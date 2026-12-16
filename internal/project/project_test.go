@@ -166,4 +166,103 @@ func TestInitListAndResolve(t *testing.T) {
 	if err != nil || createdAgain {
 		t.Fatalf("second EnsureAgentsMD expected created=false, err=nil; got created=%v err=%v", createdAgain, err)
 	}
+
+	// Verify rendered project.toml uses canonical [project] and [repos] tables.
+	tomlBytes, err := os.ReadFile(filepath.Join(res.Dir, "project.toml"))
+	if err != nil {
+		t.Fatalf("read project.toml: %v", err)
+	}
+	tomlStr := string(tomlBytes)
+	if !strings.Contains(tomlStr, "[project]") || !strings.Contains(tomlStr, "[repos]") {
+		t.Errorf("expected canonical [project] and [repos] tables in project.toml:\n%s", tomlStr)
+	}
+}
+
+func TestLoadProjectTableAndTopLevelFallback(t *testing.T) {
+	home := t.TempDir()
+	workDir := filepath.Join(home, "Work")
+	projectsDir := filepath.Join(workDir, "projects")
+	t.Setenv("HOME", home)
+	t.Setenv("UTREE_WORK_DIR", workDir)
+	t.Setenv("FIRST_MATE_PROJECTS_DIR", projectsDir)
+
+	repoDir := filepath.Join(workDir, "first-mate")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Canonical [project] table with name != slug and show_worktree_spaces = false.
+	projDir := filepath.Join(projectsDir, "first-mate-lab")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	canonicalTOML := `
+[project]
+name = "devxp"
+show_worktree_spaces = false
+default_agent = "codex"
+controller_template = "custom-ctrl"
+
+[repos]
+first-mate = "` + repoDir + `"
+`
+	if err := os.WriteFile(filepath.Join(projDir, "project.toml"), []byte(canonicalTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := Load(projDir)
+	if err != nil {
+		t.Fatalf("Load canonical [project] failed: %v", err)
+	}
+	if p.Slug != "first-mate-lab" || p.Name != "devxp" {
+		t.Errorf("expected slug=first-mate-lab name=devxp, got slug=%q name=%q", p.Slug, p.Name)
+	}
+	if p.ShowWorktreeSpaces {
+		t.Errorf("expected ShowWorktreeSpaces=false")
+	}
+	if p.DefaultAgent != "codex" || p.ControllerTemplate != "custom-ctrl" {
+		t.Errorf("unexpected agent/template: %+v", p)
+	}
+	if len(p.Repos) != 1 || p.Repos[0].Name != "first-mate" || p.Repos[0].Path != RealPath(repoDir) {
+		t.Errorf("unexpected repos: %+v", p.Repos)
+	}
+
+	// Verify List() JSON emits name != slug and show_worktree_spaces = false.
+	list, err := List()
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	rawJSON, err := json.Marshal(list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded ProjectsList
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Projects) != 1 || decoded.Projects[0].Slug != "first-mate-lab" || decoded.Projects[0].Name != "devxp" || decoded.Projects[0].ShowWorktreeSpaces {
+		t.Errorf("unexpected ProjectsList JSON: %s", string(rawJSON))
+	}
+
+	// 2. Legacy top-level fallback when [project] table is absent.
+	legacyDir := filepath.Join(projectsDir, "legacy-proj")
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyTOML := `
+name = "legacy-display"
+show_worktree_spaces = false
+default_agent = "codex"
+controller_template = "legacy-ctrl"
+`
+	if err := os.WriteFile(filepath.Join(legacyDir, "project.toml"), []byte(legacyTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lp, err := Load(legacyDir)
+	if err != nil {
+		t.Fatalf("Load legacy top-level failed: %v", err)
+	}
+	if lp.Slug != "legacy-proj" || lp.Name != "legacy-display" || lp.ShowWorktreeSpaces || lp.DefaultAgent != "codex" || lp.ControllerTemplate != "legacy-ctrl" {
+		t.Errorf("unexpected legacy project: %+v", lp)
+	}
 }

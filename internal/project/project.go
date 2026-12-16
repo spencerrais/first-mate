@@ -133,12 +133,20 @@ func RealPath(p string) string {
 	return filepath.Clean(p)
 }
 
-type rawProjectConfig struct {
+type rawProjectMeta struct {
 	Name               string `toml:"name"`
 	DefaultAgent       string `toml:"default_agent"`
 	ControllerTemplate string `toml:"controller_template"`
 	ShowWorktreeSpaces *bool  `toml:"show_worktree_spaces"`
-	Repos              any    `toml:"repos"`
+}
+
+type rawProjectConfig struct {
+	Project            *rawProjectMeta `toml:"project"`
+	Name               string          `toml:"name"`
+	DefaultAgent       string          `toml:"default_agent"`
+	ControllerTemplate string          `toml:"controller_template"`
+	ShowWorktreeSpaces *bool           `toml:"show_worktree_spaces"`
+	Repos              any             `toml:"repos"`
 }
 
 // Load reads a First Mate project from projectDir.
@@ -151,21 +159,38 @@ func Load(projectDir string) (*Project, error) {
 	}
 
 	slug := filepath.Base(dir)
+
 	name := strings.TrimSpace(raw.Name)
-	if name == "" {
-		name = slug
-	}
 	defaultAgent := strings.TrimSpace(raw.DefaultAgent)
-	if defaultAgent == "" {
-		defaultAgent = DefaultAgent
-	}
 	controllerTemplate := strings.TrimSpace(raw.ControllerTemplate)
-	if controllerTemplate == "" {
-		controllerTemplate = DefaultControllerTemplate
-	}
 	showSpaces := true
 	if raw.ShowWorktreeSpaces != nil {
 		showSpaces = *raw.ShowWorktreeSpaces
+	}
+
+	if raw.Project != nil {
+		if v := strings.TrimSpace(raw.Project.Name); v != "" {
+			name = v
+		}
+		if v := strings.TrimSpace(raw.Project.DefaultAgent); v != "" {
+			defaultAgent = v
+		}
+		if v := strings.TrimSpace(raw.Project.ControllerTemplate); v != "" {
+			controllerTemplate = v
+		}
+		if raw.Project.ShowWorktreeSpaces != nil {
+			showSpaces = *raw.Project.ShowWorktreeSpaces
+		}
+	}
+
+	if name == "" {
+		name = slug
+	}
+	if defaultAgent == "" {
+		defaultAgent = DefaultAgent
+	}
+	if controllerTemplate == "" {
+		controllerTemplate = DefaultControllerTemplate
 	}
 
 	workDir, _ := WorkDir()
@@ -565,23 +590,28 @@ func writeAgentsMD(agentsPath string) error {
 
 func renderProjectTOML(slug, defaultAgent, controllerTemplate string, showSpaces bool, repos []Repo) ([]byte, error) {
 	var buf bytes.Buffer
+	type projectSection struct {
+		Name               string `toml:"name"`
+		ShowWorktreeSpaces bool   `toml:"show_worktree_spaces"`
+		DefaultAgent       string `toml:"default_agent"`
+		ControllerTemplate string `toml:"controller_template"`
+	}
 	type tomlDoc struct {
-		Name               string            `toml:"name"`
-		DefaultAgent       string            `toml:"default_agent"`
-		ControllerTemplate string            `toml:"controller_template"`
-		ShowWorktreeSpaces bool              `toml:"show_worktree_spaces"`
-		Repos              map[string]string `toml:"repos,omitempty"`
+		Project projectSection    `toml:"project"`
+		Repos   map[string]string `toml:"repos,omitempty"`
 	}
 	repoMap := make(map[string]string, len(repos))
 	for _, r := range repos {
 		repoMap[r.Name] = r.Path
 	}
 	doc := tomlDoc{
-		Name:               slug,
-		DefaultAgent:       defaultAgent,
-		ControllerTemplate: controllerTemplate,
-		ShowWorktreeSpaces: showSpaces,
-		Repos:              repoMap,
+		Project: projectSection{
+			Name:               slug,
+			ShowWorktreeSpaces: showSpaces,
+			DefaultAgent:       defaultAgent,
+			ControllerTemplate: controllerTemplate,
+		},
+		Repos: repoMap,
 	}
 	if err := toml.NewEncoder(&buf).Encode(doc); err != nil {
 		return nil, fmt.Errorf("encode project.toml: %w", err)
