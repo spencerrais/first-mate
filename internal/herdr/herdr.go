@@ -55,6 +55,24 @@ func (c *Client) bin() string {
 	return "herdr-app"
 }
 
+// Binary returns the configured herdr-app executable name/path.
+func (c *Client) Binary() string {
+	return c.bin()
+}
+
+// UsesExec reports whether the client executes real OS binaries.
+func (c *Client) UsesExec() bool {
+	if c.Runner == nil {
+		return true
+	}
+	switch c.Runner.(type) {
+	case ExecRunner, *ExecRunner:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) runner() Runner {
 	if c.Runner != nil {
 		return c.Runner
@@ -346,6 +364,55 @@ func (c *Client) ClosePlaceholderTabWhenReady(ctx context.Context, spaceID, term
 	}
 
 	return false, nil
+}
+
+// Status checks whether Herdr Desktop is running via `herdr-app status`.
+func (c *Client) Status(ctx context.Context) error {
+	_, stderr, err := c.runner().Run(ctx, c.bin(), "status")
+	if err != nil {
+		return fmt.Errorf("herdr-app status failed: %w (%s)", err, strings.TrimSpace(string(stderr)))
+	}
+	return nil
+}
+
+// OpenSpaceOptions configures opening a Herdr space during `fm sync`.
+type OpenSpaceOptions struct {
+	Name             string
+	Folder           string
+	Argv             []string
+	NoFocus          bool
+	OpenChangesPanel bool
+}
+
+// OpenSpace creates a new Herdr space via `herdr-app do space.new` and
+// optionally opens the changes panel.
+func (c *Client) OpenSpace(ctx context.Context, opts OpenSpaceOptions) error {
+	args := []string{
+		"--name", opts.Name,
+		"--folder", realPath(opts.Folder),
+	}
+	if len(opts.Argv) > 0 {
+		argvJSON, err := json.Marshal(opts.Argv)
+		if err != nil {
+			return fmt.Errorf("marshal herdr.argv: %w", err)
+		}
+		args = append(args, "--argv", string(argvJSON))
+	}
+	if opts.NoFocus {
+		args = append(args, "--focus", "false")
+	}
+	if _, err := c.Do(ctx, "space.new", args...); err != nil {
+		return err
+	}
+	if opts.OpenChangesPanel {
+		if _, err := c.Do(ctx, "layout.select", "--stack", "panel-body", "--child", "changes"); err != nil {
+			return err
+		}
+		if _, err := c.Do(ctx, "layout.show", "--id", "panel"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CloseSpaceByFolder closes the local Herdr space whose realpath folder matches folder.

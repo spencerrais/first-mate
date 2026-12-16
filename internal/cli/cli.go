@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -21,23 +22,25 @@ import (
 
 // App holds dependencies for executing `fm` CLI commands.
 type App struct {
-	HC     *hc.Client
-	Herdr  *herdr.Client
-	Stdout io.Writer
-	Stderr io.Writer
-	Getwd  func() (string, error)
-	Getenv func(string) string
+	HC       *hc.Client
+	Herdr    *herdr.Client
+	Stdout   io.Writer
+	Stderr   io.Writer
+	Getwd    func() (string, error)
+	Getenv   func(string) string
+	LookPath func(string) (string, error)
 }
 
 // NewApp creates an App wired to real system binaries and stdio.
 func NewApp() *App {
 	return &App{
-		HC:     hc.NewClient(),
-		Herdr:  herdr.NewClient(),
-		Stdout: os.Stdout,
-		Stderr: os.Stderr,
-		Getwd:  os.Getwd,
-		Getenv: os.Getenv,
+		HC:       hc.NewClient(),
+		Herdr:    herdr.NewClient(),
+		Stdout:   os.Stdout,
+		Stderr:   os.Stderr,
+		Getwd:    os.Getwd,
+		Getenv:   os.Getenv,
+		LookPath: exec.LookPath,
 	}
 }
 
@@ -86,6 +89,20 @@ func (a *App) herdrClient() *herdr.Client {
 	return herdr.NewClient()
 }
 
+func (a *App) checkBinary(bin string, usesExec bool) error {
+	look := a.LookPath
+	if look == nil {
+		if !usesExec {
+			return nil
+		}
+		look = exec.LookPath
+	}
+	if _, err := look(bin); err != nil {
+		return fmt.Errorf("required binary %q not found in PATH: %w", bin, err)
+	}
+	return nil
+}
+
 func (a *App) writeJSON(v any) error {
 	enc := json.NewEncoder(a.stdout())
 	enc.SetIndent("", "  ")
@@ -115,6 +132,8 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		return a.runStatus(ctx, rest)
 	case "remove", "rm":
 		return a.runRemove(ctx, rest)
+	case "sync":
+		return a.runSync(ctx, rest)
 	case "setup":
 		return a.runSetup(ctx, rest)
 	case "-h", "--help", "help":
@@ -135,6 +154,7 @@ Usage:
   fm projects [--json]
   fm status [project] [--json]
   fm remove --repo <repo> --worktree <wt> [--project <p>] [--delete-branch] [--force]
+  fm sync [--project <p>] [--no-focus] [--dry-run] [--json]
   fm setup [--dry-run] [--force]`)
 }
 
@@ -462,6 +482,19 @@ func (a *App) runSpawn(ctx context.Context, args []string) error {
 		visible = false
 	case *focus:
 		visible = true
+	}
+
+	// Pre-flight check required binaries BEFORE creating any git worktree so a
+	// missing binary never leaves a half-created worktree behind.
+	hcClient := a.hcClient()
+	if err := a.checkBinary(hcClient.Binary(), hcClient.UsesExec()); err != nil {
+		return err
+	}
+	herdrClient := a.herdrClient()
+	if visible {
+		if err := a.checkBinary(herdrClient.Binary(), herdrClient.UsesExec()); err != nil {
+			return err
+		}
 	}
 
 	wtRes, err := gitwt.CreateWorktree(ctx, gitwt.CreateOptions{

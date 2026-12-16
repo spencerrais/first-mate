@@ -53,6 +53,24 @@ func (c *Client) bin() string {
 	return "hc"
 }
 
+// Binary returns the configured hc executable name/path.
+func (c *Client) Binary() string {
+	return c.bin()
+}
+
+// UsesExec reports whether the client executes real OS binaries.
+func (c *Client) UsesExec() bool {
+	if c.Runner == nil {
+		return true
+	}
+	switch c.Runner.(type) {
+	case ExecRunner, *ExecRunner:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) runner() Runner {
 	if c.Runner != nil {
 		return c.Runner

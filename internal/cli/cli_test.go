@@ -710,3 +710,265 @@ func TestCLISpawnDefaultBranchSpaceNameAndTableOutputs(t *testing.T) {
 		t.Errorf("unexpected status table output:\n%s", out.String())
 	}
 }
+
+func TestCLISyncFlows(t *testing.T) {
+	ctx := context.Background()
+	home, workDir, _, svcRoot, svcMain := setupTempEnv(t)
+
+	// Add a feature worktree in svc.
+	svcFeat := filepath.Join(svcRoot, "feat-sync")
+	gitExec(t, svcMain, "worktree", "add", "-b", "feat-sync", svcFeat, "main")
+
+	// Create a second repo under UTREE_WORK_DIR with a `.utree/` directory and custom herdr config.
+	extraRoot := filepath.Join(workDir, "extra")
+	extraMain := filepath.Join(extraRoot, "main")
+	if err := os.MkdirAll(extraMain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitExec(t, extraMain, "init", "-b", "main")
+	gitExec(t, extraMain, "config", "user.name", "Test User")
+	gitExec(t, extraMain, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(extraMain, "README.md"), []byte("# extra\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitExec(t, extraMain, "add", "README.md")
+	gitExec(t, extraMain, "commit", "-m", "init")
+	if err := os.MkdirAll(filepath.Join(extraRoot, ".utree"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extraCfg := `
+[herdr]
+argv = ["codex"]
+open_changes_panel = false
+name_template = "{repo}:{worktree}"
+`
+	if err := os.WriteFile(filepath.Join(extraRoot, ".utree", "config.toml"), []byte(extraCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also create global ~/.config/utree/config.toml setting a default argv for svc (which has no .utree/config.toml).
+	globalUtreeDir := filepath.Join(home, ".config", "utree")
+	if err := os.MkdirAll(globalUtreeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(globalUtreeDir, "config.toml"), []byte("[herdr]\nargv = [\"agy\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register `svc` in a First Mate project (and also add `.utree/` to svc to verify realpath dedup!).
+	if err := os.MkdirAll(filepath.Join(svcRoot, ".utree"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initApp := &App{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	if err := initApp.Run(ctx, []string{"init", "sync-proj", "svc"}); err != nil {
+		t.Fatalf("init sync-proj failed: %v", err)
+	}
+
+	// 1. When Herdr is NOT running (not --dry-run), `fm sync` exits 0 cleanly without opening anything.
+	herdrDown := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			if args[0] == "status" {
+				return nil, []byte("herdr-app not running"), errors.New("exit 1")
+			}
+			t.Errorf("unexpected herdr-app call when status failed: %v", args)
+			return nil, nil, errors.New("unexpected")
+		},
+	}
+	var out bytes.Buffer
+	appDown := &App{Herdr: &herdr.Client{Runner: herdrDown}, Stdout: &out, Stderr: &bytes.Buffer{}}
+	if err := appDown.Run(ctx, []string{"sync", "--json"}); err != nil {
+		t.Fatalf("fm sync should exit 0 when Herdr is not running, got: %v", err)
+	}
+	var downRep SyncReport
+	if err := json.Unmarshal(out.Bytes(), &downRep); err != nil {
+		t.Fatalf("parse down sync JSON: %v", err)
+	}
+	if downRep.HerdrRunning || downRep.Opened != 0 {
+		t.Fatalf("expected herdr_running=false opened=0, got %+v", downRep)
+	}
+
+	// 2. `--dry-run --json` discovers both `svc` (deduped!) and `extra`, skips already-open `svc/main`, and does not mutate Herdr.
+	herdrDry := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			if args[0] == "ls" {
+				b, _ := json.Marshal(herdr.ListResponse{
+					Spaces: []herdr.Space{{ID: "sp-svc-main", Name: "svc--main", Folder: svcMain}},
+				})
+				return b, nil, nil
+			}
+			t.Errorf("--dry-run must not mutate Herdr: %v", args)
+			return nil, nil, errors.New("unexpected mutation")
+		},
+	}
+	out.Reset()
+	appDry := &App{Herdr: &herdr.Client{Runner: herdrDry}, Stdout: &out, Stderr: &bytes.Buffer{}}
+	if err := appDry.Run(ctx, []string{"sync", "--dry-run", "--json"}); err != nil {
+		t.Fatalf("fm sync --dry-run failed: %v", err)
+	}
+	var dryRep SyncReport
+	if err := json.Unmarshal(out.Bytes(), &dryRep); err != nil {
+		t.Fatalf("parse dry-run sync JSON: %v", err)
+	}
+	if !dryRep.DryRun || dryRep.Skipped != 1 || dryRep.WouldOpen != 2 || len(dryRep.Worktrees) != 3 {
+		t.Fatalf("unexpected dry-run report (expected 1 skipped, 2 would_open, 3 total): %+v", dryRep)
+	}
+
+	// 3. Live `fm sync --no-focus --json` opens `extra:main` (no changes panel, argv=["codex"])
+	// and `feat-sync` (changes panel true, argv=["agy"]), with `--focus false`.
+	var doCalls [][]string
+	herdrLive := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			switch args[0] {
+			case "status":
+				return []byte(`{"layout":"first-mate"}`), nil, nil
+			case "ls":
+				b, _ := json.Marshal(herdr.ListResponse{
+					Spaces: []herdr.Space{{ID: "sp-svc-main", Name: "svc--main", Folder: svcMain}},
+				})
+				return b, nil, nil
+			case "do":
+				doCalls = append(doCalls, args)
+				return []byte(`{}`), nil, nil
+			default:
+				return nil, nil, errors.New("unexpected")
+			}
+		},
+	}
+	out.Reset()
+	appLive := &App{Herdr: &herdr.Client{Runner: herdrLive}, Stdout: &out, Stderr: &bytes.Buffer{}}
+	if err := appLive.Run(ctx, []string{"sync", "--no-focus", "--json"}); err != nil {
+		t.Fatalf("fm sync live failed: %v", err)
+	}
+	var liveRep SyncReport
+	if err := json.Unmarshal(out.Bytes(), &liveRep); err != nil {
+		t.Fatalf("parse live sync JSON: %v", err)
+	}
+	if liveRep.Opened != 2 || liveRep.Skipped != 1 {
+		t.Fatalf("expected opened=2 skipped=1, got %+v", liveRep)
+	}
+
+	// Verify exact doCalls sequence:
+	// First sorted worktree is extra/main (open_changes_panel=false -> 1 space.new call).
+	// Second is svc/feat-sync (open_changes_panel=true -> space.new + layout.select + layout.show).
+	wantDoCalls := [][]string{
+		{"do", "space.new", "--name", "extra:main", "--folder", extraMain, "--argv", `["codex"]`, "--focus", "false"},
+		{"do", "space.new", "--name", "feat-sync", "--folder", svcFeat, "--argv", `["agy"]`, "--focus", "false"},
+		{"do", "layout.select", "--stack", "panel-body", "--child", "changes"},
+		{"do", "layout.show", "--id", "panel"},
+	}
+	if len(doCalls) != len(wantDoCalls) {
+		t.Fatalf("doCalls count = %d, want %d:\n got: %v\nwant: %v", len(doCalls), len(wantDoCalls), doCalls, wantDoCalls)
+	}
+	for i := range wantDoCalls {
+		if !slices.Equal(doCalls[i], wantDoCalls[i]) {
+			t.Errorf("doCalls[%d] =\n  %v\nwant:\n  %v", i, doCalls[i], wantDoCalls[i])
+		}
+	}
+
+	// 4. `--project sync-proj --dry-run --json` scopes ONLY to `svc` (2 worktrees, excludes `extra`).
+	out.Reset()
+	appScoped := &App{Herdr: &herdr.Client{Runner: herdrDry}, Stdout: &out, Stderr: &bytes.Buffer{}}
+	if err := appScoped.Run(ctx, []string{"sync", "--project", "sync-proj", "--dry-run", "--json"}); err != nil {
+		t.Fatalf("fm sync --project failed: %v", err)
+	}
+	var scopedRep SyncReport
+	if err := json.Unmarshal(out.Bytes(), &scopedRep); err != nil {
+		t.Fatalf("parse scoped sync JSON: %v", err)
+	}
+	if scopedRep.Project != "sync-proj" || len(scopedRep.Worktrees) != 2 || scopedRep.WouldOpen != 1 || scopedRep.Skipped != 1 {
+		t.Fatalf("unexpected scoped sync report: %+v", scopedRep)
+	}
+}
+
+func TestCLISpawnPreflightBinaryValidation(t *testing.T) {
+	ctx := context.Background()
+	_, _, _, repoRoot, mainWT := setupTempEnv(t)
+
+	var out bytes.Buffer
+	initApp := &App{Stdout: &out, Stderr: &bytes.Buffer{}}
+	if err := initApp.Run(ctx, []string{"init", "preflight-proj", "svc"}); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	var initRes project.InitResult
+	_ = json.Unmarshal(out.Bytes(), &initRes)
+
+	// Case 1: Missing `hc` binary fails BEFORE creating worktree or branch.
+	appMissingHC := &App{
+		HC:     &hc.Client{Runner: &mockRunner{handler: func(string, []string) ([]byte, []byte, error) { return nil, nil, errors.New("should not run") }}},
+		Herdr:  &herdr.Client{Runner: &mockRunner{handler: func(string, []string) ([]byte, []byte, error) { return nil, nil, errors.New("should not run") }}},
+		Stdout: &bytes.Buffer{},
+		Stderr: &bytes.Buffer{},
+		Getwd:  func() (string, error) { return initRes.Dir, nil },
+		LookPath: func(bin string) (string, error) {
+			if bin == "hc" {
+				return "", exec.ErrNotFound
+			}
+			return "/usr/bin/" + bin, nil
+		},
+	}
+	err := appMissingHC.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "no-hc-wt", "--task", "test"})
+	if err == nil || !strings.Contains(err.Error(), "hc") {
+		t.Fatalf("expected missing hc error, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(repoRoot, "no-hc-wt")); !os.IsNotExist(statErr) {
+		t.Errorf("worktree directory must NOT be created when hc is missing")
+	}
+	branches := gitExec(t, mainWT, "branch", "--list", "no-hc-wt")
+	if branches != "" {
+		t.Errorf("branch must NOT be created when hc is missing, got %q", branches)
+	}
+
+	// Case 2: Visible spawn with missing `herdr-app` fails BEFORE creating worktree or branch.
+	appMissingHerdr := &App{
+		HC:     &hc.Client{Runner: &mockRunner{handler: func(string, []string) ([]byte, []byte, error) { return nil, nil, errors.New("should not run") }}},
+		Herdr:  &herdr.Client{Runner: &mockRunner{handler: func(string, []string) ([]byte, []byte, error) { return nil, nil, errors.New("should not run") }}},
+		Stdout: &bytes.Buffer{},
+		Stderr: &bytes.Buffer{},
+		Getwd:  func() (string, error) { return initRes.Dir, nil },
+		LookPath: func(bin string) (string, error) {
+			if bin == "herdr-app" {
+				return "", exec.ErrNotFound
+			}
+			return "/usr/bin/" + bin, nil
+		},
+	}
+	err = appMissingHerdr.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "no-herdr-wt", "--visible", "--task", "test"})
+	if err == nil || !strings.Contains(err.Error(), "herdr-app") {
+		t.Fatalf("expected missing herdr-app error, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(repoRoot, "no-herdr-wt")); !os.IsNotExist(statErr) {
+		t.Errorf("worktree directory must NOT be created when visible spawn lacks herdr-app")
+	}
+	branches = gitExec(t, mainWT, "branch", "--list", "no-herdr-wt")
+	if branches != "" {
+		t.Errorf("branch must NOT be created when visible spawn lacks herdr-app, got %q", branches)
+	}
+
+	// Case 3: Hidden spawn (`--hidden`) succeeds even when `herdr-app` is missing (only `hc` is required).
+	hcOK := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			return []byte(`{"address":"t7s","name":"svc-hidden-ok","state":"live"}`), nil, nil
+		},
+	}
+	out.Reset()
+	appHiddenOK := &App{
+		HC:     &hc.Client{Runner: hcOK},
+		Herdr:  &herdr.Client{Runner: &mockRunner{handler: func(string, []string) ([]byte, []byte, error) { return nil, nil, errors.New("should not run") }}},
+		Stdout: &out,
+		Stderr: &bytes.Buffer{},
+		Getwd:  func() (string, error) { return initRes.Dir, nil },
+		Getenv: func(string) string { return "" },
+		LookPath: func(bin string) (string, error) {
+			if bin == "herdr-app" {
+				return "", exec.ErrNotFound
+			}
+			return "/usr/bin/" + bin, nil
+		},
+	}
+	if err := appHiddenOK.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "hidden-ok", "--hidden", "--task", "test"}); err != nil {
+		t.Fatalf("expected --hidden spawn to succeed without herdr-app, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(repoRoot, "hidden-ok")); statErr != nil {
+		t.Errorf("expected worktree hidden-ok to be created: %v", statErr)
+	}
+}

@@ -216,3 +216,57 @@ func TestCloseSpaceByFolder(t *testing.T) {
 		t.Errorf("space.close args = %v, want %v", closeArgs, want)
 	}
 }
+
+func TestStatusAndOpenSpace(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	fr := &fakeRunner{
+		handler: func(args []string) ([]byte, []byte, error) {
+			return []byte(`{}`), nil, nil
+		},
+	}
+	c := &Client{Runner: fr}
+
+	if err := c.Status(ctx); err != nil {
+		t.Fatalf("Status error: %v", err)
+	}
+	if !reflect.DeepEqual(fr.calls[0], []string{"status"}) {
+		t.Errorf("Status args = %v, want [status]", fr.calls[0])
+	}
+
+	fr.calls = nil
+	if err := c.OpenSpace(ctx, OpenSpaceOptions{
+		Name:             "svc--main",
+		Folder:           dir,
+		Argv:             []string{"agy"},
+		NoFocus:          true,
+		OpenChangesPanel: true,
+	}); err != nil {
+		t.Fatalf("OpenSpace error: %v", err)
+	}
+	wantCalls := [][]string{
+		{"do", "space.new", "--name", "svc--main", "--folder", dir, "--argv", `["agy"]`, "--focus", "false"},
+		{"do", "layout.select", "--stack", "panel-body", "--child", "changes"},
+		{"do", "layout.show", "--id", "panel"},
+	}
+	if !reflect.DeepEqual(fr.calls, wantCalls) {
+		t.Errorf("OpenSpace calls mismatch:\n got: %v\nwant: %v", fr.calls, wantCalls)
+	}
+
+	// OpenChangesPanel=false skips layout.select and layout.show.
+	fr.calls = nil
+	if err := c.OpenSpace(ctx, OpenSpaceOptions{
+		Name:             "feat",
+		Folder:           dir,
+		OpenChangesPanel: false,
+	}); err != nil {
+		t.Fatalf("OpenSpace without panel error: %v", err)
+	}
+	wantNoPanel := [][]string{
+		{"do", "space.new", "--name", "feat", "--folder", dir},
+	}
+	if !reflect.DeepEqual(fr.calls, wantNoPanel) {
+		t.Errorf("OpenSpace(no panel) calls mismatch:\n got: %v\nwant: %v", fr.calls, wantNoPanel)
+	}
+}

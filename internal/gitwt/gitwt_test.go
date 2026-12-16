@@ -401,3 +401,72 @@ func TestPlainRepoWorktreeLayout(t *testing.T) {
 		t.Errorf("expected WorktreeRemoved=true and merged BranchDeleted=true; got %+v", rem)
 	}
 }
+
+func TestLoadHerdrConfigAndRenderSpaceName(t *testing.T) {
+	home := t.TempDir()
+	xdg := filepath.Join(home, ".config")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	repoRoot := filepath.Join(home, "Work", "demo")
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Defaults when no config files exist.
+	def := LoadHerdrConfig(repoRoot)
+	if !def.OpenChangesPanel || def.NameTemplate != "auto" || len(def.Argv) != 0 {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+
+	// 2. Global ~/.config/utree/config.toml sets defaults.
+	globalDir := filepath.Join(xdg, "utree")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	globalTOML := `
+[herdr]
+argv = ["pi", "--fast"]
+open_changes_panel = false
+name_template = "{repo}/{worktree}"
+`
+	if err := os.WriteFile(filepath.Join(globalDir, "config.toml"), []byte(globalTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fromGlobal := LoadHerdrConfig(repoRoot)
+	if fromGlobal.OpenChangesPanel || fromGlobal.NameTemplate != "{repo}/{worktree}" || len(fromGlobal.Argv) != 2 || fromGlobal.Argv[0] != "pi" {
+		t.Fatalf("unexpected global config: %+v", fromGlobal)
+	}
+
+	// 3. Repo-local .utree/config.toml overrides selected fields.
+	localDir := filepath.Join(repoRoot, ".utree")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localTOML := `
+[herdr]
+open_changes_panel = true
+argv = []
+`
+	if err := os.WriteFile(filepath.Join(localDir, "config.toml"), []byte(localTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	merged := LoadHerdrConfig(repoRoot)
+	if !merged.OpenChangesPanel || merged.NameTemplate != "{repo}/{worktree}" || len(merged.Argv) != 0 {
+		t.Fatalf("unexpected merged config: %+v", merged)
+	}
+
+	// 4. RenderSpaceName checks.
+	if got := RenderSpaceName("auto", "svc", "main", "main", true); got != "svc--main" {
+		t.Errorf("auto default branch = %q, want svc--main", got)
+	}
+	if got := RenderSpaceName("auto", "svc", "feat-1", "feat-1", false); got != "feat-1" {
+		t.Errorf("auto feature branch = %q, want feat-1", got)
+	}
+	if got := RenderSpaceName("{repo}/{branch}", "svc", "wt-1", "feat/x", false); got != "svc/feat/x" {
+		t.Errorf("custom template = %q, want svc/feat/x", got)
+	}
+	if got := RenderSpaceName("{{repo}}--{{wt}}", "svc", "wt-1", "feat/x", false); got != "svc--wt-1" {
+		t.Errorf("double-brace template = %q, want svc--wt-1", got)
+	}
+}

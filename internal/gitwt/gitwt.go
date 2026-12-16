@@ -94,6 +94,91 @@ type utreeConfig struct {
 	Worktree struct {
 		DefaultBranch string `toml:"default_branch"`
 	} `toml:"worktree"`
+	Herdr struct {
+		Argv             []string `toml:"argv"`
+		OpenChangesPanel *bool    `toml:"open_changes_panel"`
+		NameTemplate     string   `toml:"name_template"`
+	} `toml:"herdr"`
+}
+
+// HerdrConfig holds optional utree-compatible `[herdr]` settings loaded from
+// ~/.config/utree/config.toml and overridden by <repo>/.utree/config.toml.
+type HerdrConfig struct {
+	Argv             []string
+	OpenChangesPanel bool
+	NameTemplate     string
+}
+
+// DefaultHerdrConfig returns default Herdr sync settings.
+func DefaultHerdrConfig() HerdrConfig {
+	return HerdrConfig{
+		OpenChangesPanel: true,
+		NameTemplate:     "auto",
+	}
+}
+
+// LoadHerdrConfig loads optional global (~/.config/utree/config.toml or
+// $XDG_CONFIG_HOME/utree/config.toml) and repo-local (<repo>/.utree/config.toml)
+// `[herdr]` configuration, merging repo-local fields over global defaults.
+func LoadHerdrConfig(repoRoot string) HerdrConfig {
+	cfg := DefaultHerdrConfig()
+
+	var paths []string
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		paths = append(paths, filepath.Join(xdg, "utree", "config.toml"))
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		paths = append(paths, filepath.Join(home, ".config", "utree", "config.toml"))
+	}
+	if repoRoot != "" {
+		paths = append(paths, filepath.Join(repoRoot, ".utree", "config.toml"))
+	}
+
+	for _, p := range paths {
+		var raw utreeConfig
+		if _, err := toml.DecodeFile(p, &raw); err != nil {
+			continue
+		}
+		if raw.Herdr.Argv != nil {
+			cfg.Argv = append([]string(nil), raw.Herdr.Argv...)
+		}
+		if raw.Herdr.OpenChangesPanel != nil {
+			cfg.OpenChangesPanel = *raw.Herdr.OpenChangesPanel
+		}
+		if s := strings.TrimSpace(raw.Herdr.NameTemplate); s != "" {
+			cfg.NameTemplate = s
+		}
+	}
+	return cfg
+}
+
+// RenderSpaceName computes the Herdr space name for a worktree using template
+// ("auto" or custom placeholders {repo}, {worktree}/{wt}, {branch}).
+func RenderSpaceName(tmpl, repoName, wtName, branch string, isDefaultBranch bool) string {
+	t := strings.TrimSpace(tmpl)
+	if t == "" || strings.EqualFold(t, "auto") {
+		if isDefaultBranch {
+			return repoName + "--" + wtName
+		}
+		return wtName
+	}
+	if branch == "" {
+		branch = wtName
+	}
+	replacer := strings.NewReplacer(
+		"{{repo}}", repoName,
+		"{repo}", repoName,
+		"{{worktree}}", wtName,
+		"{worktree}", wtName,
+		"{{wt}}", wtName,
+		"{wt}", wtName,
+		"{{branch}}", branch,
+		"{branch}", branch,
+	)
+	rendered := strings.TrimSpace(replacer.Replace(t))
+	if rendered == "" {
+		return wtName
+	}
+	return rendered
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, string, error) {
