@@ -94,6 +94,9 @@ func TestInitListAndResolve(t *testing.T) {
 	if !strings.Contains(string(agentsData), "Delegate all code/file edits inside member repos to workers") {
 		t.Errorf("AGENTS.md missing delegation rule")
 	}
+	if !strings.Contains(string(agentsData), "Use feature branches and pull requests") || !strings.Contains(string(agentsData), "gh pr create") {
+		t.Errorf("AGENTS.md missing PR-workflow rule")
+	}
 	for _, name := range []string{"alpha", "beta"} {
 		link := filepath.Join(res.Dir, "repos", name)
 		fi, err := os.Lstat(link)
