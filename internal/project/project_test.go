@@ -91,6 +91,9 @@ func TestInitListAndResolve(t *testing.T) {
 	if !strings.Contains(string(agentsData), "First Mate") {
 		t.Errorf("AGENTS.md missing First Mate controller rules")
 	}
+	if !strings.Contains(string(agentsData), "Delegate all code/file edits inside member repos to workers") {
+		t.Errorf("AGENTS.md missing delegation rule")
+	}
 	for _, name := range []string{"alpha", "beta"} {
 		link := filepath.Join(res.Dir, "repos", name)
 		fi, err := os.Lstat(link)
