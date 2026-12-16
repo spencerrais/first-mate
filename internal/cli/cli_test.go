@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/spencerrais/first-mate/internal/assets"
+	"github.com/spencerrais/first-mate/internal/gitwt"
 	"github.com/spencerrais/first-mate/internal/hc"
 	"github.com/spencerrais/first-mate/internal/herdr"
 	"github.com/spencerrais/first-mate/internal/project"
@@ -38,7 +39,7 @@ func (m *mockRunner) Run(_ context.Context, name string, args ...string) ([]byte
 func gitExec(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(gitwt.CleanGitEnv(os.Environ()),
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=Test User",
