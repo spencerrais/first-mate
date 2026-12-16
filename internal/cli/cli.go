@@ -283,19 +283,19 @@ func (a *App) runOpen(ctx context.Context, args []string) error {
 	}
 
 	focus := !*noFocus
-	spaceName := "fm:" + proj.Slug
+	spaceName := "fm:" + proj.Name
 	space, spaceCreated, placeholderTabID, err := a.herdrClient().FindOrCreateSpace(ctx, spaceName, proj.Dir, focus)
 	if err != nil {
 		return err
 	}
 
 	// Check if a live controller for this project is already running.
-	if liveTerms, listErr := a.hcClient().ListWithLabels(ctx, false, "project="+proj.Slug); listErr == nil {
+	if liveTerms, listErr := a.hcClient().ListWithLabels(ctx, false); listErr == nil {
 		for _, t := range liveTerms {
 			if t.State != "" && t.State != "live" {
 				continue
 			}
-			if t.Labels["project"] == proj.Slug && t.Labels["role"] == "first-mate" {
+			if matchesProjectLabel(t.Labels["project"], proj) && t.Labels["role"] == "first-mate" {
 				if focus {
 					_ = a.herdrClient().FocusAgent(ctx, t.Address)
 				}
@@ -316,10 +316,10 @@ func (a *App) runOpen(ctx context.Context, args []string) error {
 		}
 	}
 
-	termName := hc.SanitizeName("fm-" + proj.Slug)
+	termName := hc.SanitizeName("fm-" + proj.Name)
 	initPrompt := buildControllerInitPrompt(proj)
 	labels := []string{
-		"project=" + proj.Slug,
+		"project=" + proj.Name,
 		"role=first-mate",
 		"herdr.space=" + space.ID,
 	}
@@ -533,7 +533,7 @@ func (a *App) runSpawn(ctx context.Context, args []string) error {
 	workerName = hc.SanitizeName(workerName)
 
 	labels := []string{
-		"project=" + proj.Slug,
+		"project=" + proj.Name,
 		"repo=" + repo.Name,
 		"worktree=" + wtRes.Worktree,
 		"branch=" + wtRes.Branch,
@@ -544,7 +544,7 @@ func (a *App) runSpawn(ctx context.Context, args []string) error {
 		labels = append(labels, "herdr.space="+spaceID)
 	}
 
-	taskBody := buildWorkerTaskBody(proj.Slug, repo.Name, wtRes, *taskArg, parentID)
+	taskBody := buildWorkerTaskBody(proj.Name, repo.Name, wtRes, *taskArg, parentID)
 	runOpts := hc.RunOptions{
 		BG:     true,
 		Keep:   true,
@@ -589,7 +589,7 @@ func (a *App) runSpawn(ctx context.Context, args []string) error {
 	}
 
 	return a.writeJSON(SpawnResult{
-		Project:           proj.Slug,
+		Project:           proj.Name,
 		Repo:              repo.Name,
 		Worktree:          wtRes.Worktree,
 		Branch:            wtRes.Branch,
@@ -702,7 +702,7 @@ func (a *App) runStatus(ctx context.Context, args []string) error {
 		return err
 	}
 
-	terms, err := a.hcClient().ListWithLabels(ctx, false, "project="+proj.Slug)
+	terms, err := a.hcClient().ListWithLabels(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -712,7 +712,7 @@ func (a *App) runStatus(ctx context.Context, args []string) error {
 		if t.State != "" && t.State != "live" {
 			continue
 		}
-		if t.Labels["project"] != proj.Slug && t.Labels["project"] != proj.Name {
+		if !matchesProjectLabel(t.Labels["project"], proj) {
 			continue
 		}
 		agent := t.Labels["agent"]
@@ -849,12 +849,12 @@ func (a *App) runRemove(ctx context.Context, args []string) error {
 		TerminalsRemoved: []string{},
 	}
 	if proj != nil {
-		report.Project = proj.Slug
+		report.Project = proj.Name
 	}
 
-	// Kill and remove matching hc terminals.
+	// Kill and remove matching live hc terminals.
 	wtReal := project.RealPath(wt.Path)
-	terms, listErr := a.hcClient().ListWithLabels(ctx, true)
+	terms, listErr := a.hcClient().ListWithLabels(ctx, false)
 	if listErr != nil {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("hc ls failed: %v", listErr))
 	} else {
@@ -903,6 +903,13 @@ func (a *App) runRemove(ctx context.Context, args []string) error {
 	return a.writeJSON(report)
 }
 
+func matchesProjectLabel(label string, proj *project.Project) bool {
+	if proj == nil || label == "" {
+		return false
+	}
+	return label == proj.Name || label == proj.Slug
+}
+
 func terminalMatchesWorktree(t hc.Terminal, proj *project.Project, repoName, worktreeName, wtReal string) bool {
 	if t.Cwd != "" && project.RealPath(t.Cwd) == wtReal {
 		return true
@@ -914,7 +921,7 @@ func terminalMatchesWorktree(t hc.Terminal, proj *project.Project, repoName, wor
 		return false
 	}
 	if proj != nil {
-		if lblProj := t.Labels["project"]; lblProj != "" && lblProj != proj.Slug && lblProj != proj.Name {
+		if lblProj := t.Labels["project"]; lblProj != "" && !matchesProjectLabel(lblProj, proj) {
 			return false
 		}
 	}

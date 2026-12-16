@@ -364,6 +364,15 @@ func Resolve(projectArg, cwd string) (*Project, error) {
 		if _, err := os.Stat(filepath.Join(candidate, "project.toml")); err == nil {
 			return Load(candidate)
 		}
+		// Fallback: match by configured [project] name across PROJECTS_DIR.
+		if list, err := List(); err == nil && list != nil {
+			for i := range list.Projects {
+				if list.Projects[i].Name == arg {
+					p := list.Projects[i]
+					return &p, nil
+				}
+			}
+		}
 		return nil, fmt.Errorf("project %q not found in %s", projectArg, projectsDir)
 	}
 

@@ -244,6 +244,22 @@ first-mate = "` + repoDir + `"
 		t.Errorf("unexpected ProjectsList JSON: %s", string(rawJSON))
 	}
 
+	// Verify Resolve() matches both by configured [project] name ("devxp") and by directory slug ("first-mate-lab").
+	byName, err := Resolve("devxp", "")
+	if err != nil {
+		t.Fatalf("Resolve by configured name failed: %v", err)
+	}
+	if byName.Slug != "first-mate-lab" || byName.Name != "devxp" {
+		t.Errorf("Resolve(devxp) = %+v", byName)
+	}
+	bySlug, err := Resolve("first-mate-lab", "")
+	if err != nil {
+		t.Fatalf("Resolve by slug failed: %v", err)
+	}
+	if bySlug.Slug != "first-mate-lab" || bySlug.Name != "devxp" {
+		t.Errorf("Resolve(first-mate-lab) = %+v", bySlug)
+	}
+
 	// 2. Legacy top-level fallback when [project] table is absent.
 	legacyDir := filepath.Join(projectsDir, "legacy-proj")
 	if err := os.MkdirAll(legacyDir, 0o755); err != nil {

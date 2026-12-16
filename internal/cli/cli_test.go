@@ -972,3 +972,193 @@ func TestCLISpawnPreflightBinaryValidation(t *testing.T) {
 		t.Errorf("expected worktree hidden-ok to be created: %v", statErr)
 	}
 }
+
+func TestCLINameDiffersFromSlugAcrossCommands(t *testing.T) {
+	ctx := context.Background()
+	_, _, projectsDir, repoRoot, _ := setupTempEnv(t)
+
+	// Create project with slug="first-mate-lab" and [project] name="devxp".
+	projDir := filepath.Join(projectsDir, "first-mate-lab")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tomlContent := "[project]\nname = \"devxp\"\nshow_worktree_spaces = true\ndefault_agent = \"agy\"\ncontroller_template = \"first-mate\"\n\n[repos]\nsvc = \"" + repoRoot + "\"\n"
+	if err := os.WriteFile(filepath.Join(projDir, "project.toml"), []byte(tomlContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. `fm open devxp` (resolved by configured name) creates space `fm:devxp`, terminal `fm-devxp`, label `project=devxp`.
+	var openRunArgs []string
+	var openSpaceArgs []string
+	herdrOpenLS := 0
+	hcOpen := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			switch args[0] {
+			case "ls":
+				if slices.Contains(args, "--label") {
+					t.Errorf("fm open hc ls must not filter only by slug: %v", args)
+				}
+				return []byte(`{"terminals":[]}`), nil, nil
+			case "run":
+				openRunArgs = args
+				return []byte(`{"address":"t1q","name":"fm-devxp","state":"live"}`), nil, nil
+			default:
+				return nil, nil, errors.New("unexpected hc call")
+			}
+		},
+	}
+	herdrOpen := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			if args[0] == "ls" {
+				herdrOpenLS++
+				if herdrOpenLS == 1 {
+					return []byte(`{"spaces":[]}`), nil, nil
+				}
+				b, _ := json.Marshal(herdr.ListResponse{
+					Spaces: []herdr.Space{{
+						ID:     "sp-devxp",
+						Name:   "fm:devxp",
+						Folder: projDir,
+						Tabs: []herdr.Tab{
+							{ID: "tb-1", Name: "1", Terminals: []herdr.TabTerminal{{Terminal: "t-sh"}}},
+							{ID: "adopt:tb:t1q", Name: "2", Terminals: []herdr.TabTerminal{{Terminal: "t1q"}}},
+						},
+					}},
+				})
+				return b, nil, nil
+			}
+			if len(args) >= 2 && args[1] == "space.new" {
+				openSpaceArgs = args
+			}
+			return []byte(`{}`), nil, nil
+		},
+	}
+	var out bytes.Buffer
+	appOpen := &App{
+		HC: &hc.Client{Runner: hcOpen},
+		Herdr: &herdr.Client{
+			Runner:       herdrOpen,
+			PollAttempts: 2,
+			PollInterval: time.Millisecond,
+			Sleep:        func(context.Context, time.Duration) error { return nil },
+		},
+		Stdout: &out,
+		Stderr: &bytes.Buffer{},
+	}
+	if err := appOpen.Run(ctx, []string{"open", "devxp"}); err != nil {
+		t.Fatalf("fm open devxp failed: %v", err)
+	}
+	if !slices.Contains(openSpaceArgs, "fm:devxp") {
+		t.Errorf("expected space name fm:devxp, got %v", openSpaceArgs)
+	}
+	for _, req := range []string{"--name", "fm-devxp", "project=devxp", "role=first-mate"} {
+		if !slices.Contains(openRunArgs, req) {
+			t.Errorf("fm open hc run missing %q: %v", req, openRunArgs)
+		}
+	}
+
+	// 2. `fm spawn --project devxp ...` labels worker with `project=devxp`.
+	var spawnRunArgs []string
+	hcSpawn := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			spawnRunArgs = args
+			return []byte(`{"address":"t2s","name":"svc-ren","state":"live"}`), nil, nil
+		},
+	}
+	out.Reset()
+	appSpawn := &App{
+		HC:     &hc.Client{Runner: hcSpawn},
+		Herdr:  &herdr.Client{Runner: &mockRunner{handler: func(string, []string) ([]byte, []byte, error) { return []byte(`{"spaces":[]}`), nil, nil }}},
+		Stdout: &out,
+		Stderr: &bytes.Buffer{},
+		Getenv: func(string) string { return "" },
+	}
+	if err := appSpawn.Run(ctx, []string{"spawn", "--project", "devxp", "--repo", "svc", "--worktree", "ren", "--hidden", "--task", "rename task"}); err != nil {
+		t.Fatalf("fm spawn --project devxp failed: %v", err)
+	}
+	if !slices.Contains(spawnRunArgs, "project=devxp") {
+		t.Errorf("expected spawn hc run to use project=devxp label: %v", spawnRunArgs)
+	}
+	var spawnRes SpawnResult
+	_ = json.Unmarshal(out.Bytes(), &spawnRes)
+	if spawnRes.Project != "devxp" {
+		t.Errorf("spawnRes.Project = %q, want devxp", spawnRes.Project)
+	}
+
+	// 3. `fm status devxp --json` fetches live terminals without --label filter and matches BOTH name ("devxp") and slug ("first-mate-lab").
+	hcStatus := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			switch args[0] {
+			case "ls":
+				if slices.Contains(args, "--label") || slices.Contains(args, "--all") {
+					t.Errorf("fm status should call hc ls --json without --label or --all: %v", args)
+				}
+				return []byte(`{"terminals":[{"address":"t1q","name":"fm-devxp","state":"live","status":"working"},{"address":"t2s","name":"svc-ren","state":"live","status":"idle"},{"address":"t3s","name":"other-wt","state":"live","status":"idle"}]}`), nil, nil
+			case "get":
+				switch args[1] {
+				case "t1q":
+					return []byte(`{"address":"t1q","name":"fm-devxp","state":"live","status":{"state":"working"},"labels":{"project":"devxp","role":"first-mate"}}`), nil, nil
+				case "t2s":
+					return []byte(`{"address":"t2s","name":"svc-ren","state":"live","status":{"state":"idle"},"labels":{"project":"first-mate-lab","role":"worker","repo":"svc","worktree":"ren"}}`), nil, nil
+				case "t3s":
+					return []byte(`{"address":"t3s","name":"other-wt","state":"live","status":{"state":"idle"},"labels":{"project":"other-proj","role":"worker"}}`), nil, nil
+				}
+			}
+			return nil, nil, errors.New("unexpected hc call")
+		},
+	}
+	out.Reset()
+	appStatus := &App{HC: &hc.Client{Runner: hcStatus}, Stdout: &out, Stderr: &bytes.Buffer{}}
+	if err := appStatus.Run(ctx, []string{"status", "devxp", "--json"}); err != nil {
+		t.Fatalf("fm status devxp --json failed: %v", err)
+	}
+	var stRep StatusReport
+	if err := json.Unmarshal(out.Bytes(), &stRep); err != nil {
+		t.Fatalf("parse status JSON: %v", err)
+	}
+	if stRep.Project != "devxp" || stRep.Slug != "first-mate-lab" || len(stRep.Terminals) != 2 {
+		t.Fatalf("expected 2 matching terminals (devxp + first-mate-lab), got %+v", stRep)
+	}
+
+	// 4. `fm remove --project devxp --repo svc --worktree ren` fetches live terminals via ListWithLabels(ctx, false)
+	// and kills+removes terminals labeled either project=devxp or project=first-mate-lab.
+	var killed, removed []string
+	hcRem := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			switch args[0] {
+			case "ls":
+				if slices.Contains(args, "--all") || slices.Contains(args, "--label") {
+					t.Errorf("fm remove should call hc ls --json (live terminals, no --label): %v", args)
+				}
+				return []byte(`{"terminals":[{"address":"t2s","state":"live","cwd":"/unrelated-a"},{"address":"t4s","state":"live","cwd":"/unrelated-b"}]}`), nil, nil
+			case "get":
+				switch args[1] {
+				case "t2s":
+					return []byte(`{"address":"t2s","state":"live","cwd":"/unrelated-a","labels":{"project":"devxp","repo":"svc","worktree":"ren"}}`), nil, nil
+				case "t4s":
+					return []byte(`{"address":"t4s","state":"live","cwd":"/unrelated-b","labels":{"project":"first-mate-lab","repo":"svc","worktree":"ren"}}`), nil, nil
+				}
+			case "kill":
+				killed = append(killed, args[len(args)-1])
+				return []byte(`{}`), nil, nil
+			case "rm":
+				removed = append(removed, args[len(args)-1])
+				return []byte(`{}`), nil, nil
+			}
+			return nil, nil, errors.New("unexpected hc call")
+		},
+	}
+	out.Reset()
+	appRem := &App{
+		HC:     &hc.Client{Runner: hcRem},
+		Herdr:  &herdr.Client{Runner: &mockRunner{handler: func(string, []string) ([]byte, []byte, error) { return []byte(`{"spaces":[]}`), nil, nil }}},
+		Stdout: &out,
+		Stderr: &bytes.Buffer{},
+	}
+	if err := appRem.Run(ctx, []string{"remove", "--project", "devxp", "--repo", "svc", "--worktree", "ren"}); err != nil {
+		t.Fatalf("fm remove --project devxp failed: %v", err)
+	}
+	if !slices.Equal(killed, []string{"t2s", "t4s"}) || !slices.Equal(removed, []string{"t2s", "t4s"}) {
+		t.Errorf("expected both devxp and first-mate-lab terminals killed+removed, got killed=%v removed=%v", killed, removed)
+	}
+}
