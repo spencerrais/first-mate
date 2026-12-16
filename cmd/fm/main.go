@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+
+	"github.com/spencerrais/first-mate/internal/cli"
 )
 
 func main() {
-	fmt.Fprintln(os.Stderr, "fm: Go port scaffold — implementation in progress")
-	os.Exit(0)
+	app := cli.NewApp()
+	if err := app.Run(context.Background(), os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "fm: %v\n", err)
+		os.Exit(1)
+	}
 }
