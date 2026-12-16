@@ -181,6 +181,34 @@ func RenderSpaceName(tmpl, repoName, wtName, branch string, isDefaultBranch bool
 	return rendered
 }
 
+var strippedGitEnvVars = map[string]struct{}{
+	"GIT_DIR":                          {},
+	"GIT_WORK_TREE":                    {},
+	"GIT_INDEX_FILE":                   {},
+	"GIT_COMMON_DIR":                   {},
+	"GIT_OBJECT_DIRECTORY":             {},
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": {},
+	"GIT_PREFIX":                       {},
+}
+
+// CleanGitEnv returns a copy of env with inherited Git repository-override
+// variables stripped so subprocess `git -C <dir>` calls target <dir> rather
+// than an outer hook or worktree repository. If env is nil, os.Environ() is used.
+func CleanGitEnv(env []string) []string {
+	if env == nil {
+		env = os.Environ()
+	}
+	cleaned := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, strip := strippedGitEnvVars[key]; strip {
+			continue
+		}
+		cleaned = append(cleaned, entry)
+	}
+	return cleaned
+}
+
 func runGit(ctx context.Context, dir string, args ...string) (string, string, error) {
 	cmdArgs := make([]string, 0, len(args)+2)
 	if dir != "" {
@@ -188,6 +216,7 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 	}
 	cmdArgs = append(cmdArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", cmdArgs...)
+	cmd.Env = CleanGitEnv(os.Environ())
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

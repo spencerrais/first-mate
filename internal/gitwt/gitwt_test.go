@@ -13,7 +13,7 @@ import (
 func gitExec(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(CleanGitEnv(os.Environ()),
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=Test User",
@@ -468,5 +468,100 @@ argv = []
 	}
 	if got := RenderSpaceName("{{repo}}--{{wt}}", "svc", "wt-1", "feat/x", false); got != "svc--wt-1" {
 		t.Errorf("double-brace template = %q, want svc--wt-1", got)
+	}
+}
+
+func TestCleanGitEnvAndInheritedGitDirIsolation(t *testing.T) {
+	in := []string{
+		"PATH=/usr/bin",
+		"GIT_DIR=/tmp/outer/.git",
+		"GIT_WORK_TREE=/tmp/outer",
+		"GIT_INDEX_FILE=/tmp/outer/.git/index",
+		"GIT_COMMON_DIR=/tmp/outer/.git",
+		"GIT_OBJECT_DIRECTORY=/tmp/outer/.git/objects",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=/tmp/alt",
+		"GIT_PREFIX=subdir/",
+		"GIT_AUTHOR_NAME=Tester",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+	}
+	got := CleanGitEnv(in)
+	want := map[string]bool{
+		"PATH=/usr/bin":               true,
+		"GIT_AUTHOR_NAME=Tester":      true,
+		"GIT_CONFIG_GLOBAL=/dev/null": true,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("CleanGitEnv returned %v, want keys %v", got, want)
+	}
+	for _, entry := range got {
+		if !want[entry] {
+			t.Errorf("unexpected env entry retained: %q", entry)
+		}
+	}
+
+	// Simulate running inside a git hook where GIT_DIR et al. point at an outer repo.
+	ctx := context.Background()
+	_, decoyMain := setupSiblingRepo(t, "decoy", "main")
+	decoyGitDir := filepath.Join(decoyMain, ".git")
+	decoyHeadBefore := gitExec(t, decoyMain, "rev-parse", "HEAD")
+
+	t.Setenv("GIT_DIR", decoyGitDir)
+	t.Setenv("GIT_WORK_TREE", decoyMain)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(decoyGitDir, "index"))
+	t.Setenv("GIT_COMMON_DIR", decoyGitDir)
+	t.Setenv("GIT_OBJECT_DIRECTORY", filepath.Join(decoyGitDir, "objects"))
+	t.Setenv("GIT_ALTERNATE_OBJECT_DIRECTORIES", filepath.Join(decoyGitDir, "objects"))
+	t.Setenv("GIT_PREFIX", "nested/")
+
+	// Create and manipulate a separate repo while GIT_DIR points at decoy.
+	repoRoot, mainWT := setupSiblingRepo(t, "target", "main")
+
+	info, err := InspectRepo(ctx, repoRoot)
+	if err != nil {
+		t.Fatalf("InspectRepo with GIT_DIR set: %v", err)
+	}
+	if info.Layout != LayoutSibling || info.DefaultBranch != "main" || realPath(info.DefaultWorktreePath) != realPath(mainWT) {
+		t.Fatalf("unexpected InspectRepo result: %+v", info)
+	}
+
+	created, err := CreateWorktree(ctx, CreateOptions{
+		RepoRoot: repoRoot,
+		Worktree: "hook-safe",
+	})
+	if err != nil {
+		t.Fatalf("CreateWorktree with GIT_DIR set: %v", err)
+	}
+	if !created.Created || created.Branch != "hook-safe" {
+		t.Fatalf("unexpected CreateWorktree result: %+v", created)
+	}
+
+	dirty, _, err := IsDirty(ctx, created.Path)
+	if err != nil || dirty {
+		t.Fatalf("IsDirty(created) = (%v, %v), want (false, nil)", dirty, err)
+	}
+
+	removed, err := RemoveWorktree(ctx, RemoveOptions{
+		RepoRoot: repoRoot,
+		Worktree: "hook-safe",
+	})
+	if err != nil || !removed.WorktreeRemoved || !removed.BranchDeleted {
+		t.Fatalf("RemoveWorktree with GIT_DIR set = (%+v, %v), want removed+deleted", removed, err)
+	}
+
+	// Verify the outer decoy repo was completely untouched.
+	decoyHeadAfter := gitExec(t, decoyMain, "rev-parse", "HEAD")
+	if decoyHeadAfter != decoyHeadBefore {
+		t.Errorf("decoy HEAD changed from %s to %s", decoyHeadBefore, decoyHeadAfter)
+	}
+	decoyBare := gitExec(t, decoyMain, "rev-parse", "--is-bare-repository")
+	if decoyBare != "false" {
+		t.Errorf("decoy bare = %q, want false", decoyBare)
+	}
+	decoyWTs, err := ListWorktrees(ctx, decoyMain)
+	if err != nil {
+		t.Fatalf("ListWorktrees(decoy): %v", err)
+	}
+	if len(decoyWTs) != 1 || realPath(decoyWTs[0].Path) != realPath(decoyMain) {
+		t.Errorf("decoy worktrees unexpectedly modified: %+v", decoyWTs)
 	}
 }

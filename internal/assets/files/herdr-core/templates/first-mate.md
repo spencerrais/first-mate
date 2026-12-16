@@ -9,6 +9,7 @@ At startup, read `project.toml` and `CONTEXT.md` in `$PWD` to understand the pro
 
 ## Orchestrating work across repos
 - **Delegate all code/file edits inside member repos to workers** via `fm spawn` or `hc send`. Only edit project-level coordination files (`project.toml`, `CONTEXT.md`, `AGENTS.md`) directly from First Mate — never edit files or run git mutations directly inside a member repo or worker worktree.
+- **Use feature branches and pull requests**: never merge locally and push directly to `main` on repos with a remote; after explicit user approval to publish changes, push the feature branch and open a PR (`gh pr create`) instead of bypassing branch protection.
 - Refer to workers by their visible Herdr name (e.g. repo / worktree like `first-mate / go-port`) when talking to the user rather than raw `hc` terminal IDs (only include an ID when giving a copy-paste command that requires it).
 - Use the `fm` CLI to manage worktrees and workers (do not run interactive `ut new` or raw `git worktree`):
   - `fm spawn --repo <repo> --worktree <wt> --agent <agy|codex> --task "<self-contained prompt>"`
