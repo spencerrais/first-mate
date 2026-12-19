@@ -267,10 +267,12 @@ export default class FirstMatesView extends View {
         for (const w of repoWorkers) {
           const pic = appIcon(w.program, 13, t);
           const label = w.labels?.worktree || w.name || w.address;
+          const agentDesc = w.labels?.agent || w.program?.name || "worker";
+          const workerMeta = w.labels?.model ? `${agentDesc} · ${w.labels.model}` : agentDesc;
           rows.push(
             h_flex().id(`fm-worker-${slug}-${w.address}`).h(24).pl(42).pr(8).gap(6).rounded(6).flex_none().items_center()
               .hover((s) => s.bg(t.hover)).cursor_pointer()
-              .tooltip(`${w.name || w.address} (${w.labels?.agent || w.program?.name || "worker"})`)
+              .tooltip(`${w.name || w.address} (${workerMeta})`)
               .on_click(() => this.focusWorker(w, paneByTerminal))
               .when(Boolean(pic), (el) => el.child(pic))
               .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(label))

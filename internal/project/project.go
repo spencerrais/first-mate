@@ -31,6 +31,7 @@ type Project struct {
 	Dir                string `json:"dir"`
 	ShowWorktreeSpaces bool   `json:"show_worktree_spaces"`
 	DefaultAgent       string `json:"default_agent"`
+	DefaultModel       string `json:"default_model,omitempty"`
 	ControllerTemplate string `json:"-"`
 	Repos              []Repo `json:"repos"`
 }
@@ -46,6 +47,7 @@ type InitOptions struct {
 	Slug         string
 	RepoArgs     []string
 	DefaultAgent string
+	DefaultModel string
 	Force        bool
 	Cwd          string
 }
@@ -59,6 +61,7 @@ type InitResult struct {
 	ContextMD          string `json:"context_md"`
 	AgentsMD           string `json:"agents_md"`
 	DefaultAgent       string `json:"default_agent"`
+	DefaultModel       string `json:"default_model,omitempty"`
 	ControllerTemplate string `json:"controller_template"`
 	ShowWorktreeSpaces bool   `json:"show_worktree_spaces"`
 	Repos              []Repo `json:"repos"`
@@ -108,13 +111,13 @@ func ProjectsDir() (string, error) {
 	return filepath.Join(workDir, "projects"), nil
 }
 
-// ValidateAgent verifies an agent name is supported ("agy" or "codex").
+// ValidateAgent verifies an agent name is supported ("agy", "codex", or "pi").
 func ValidateAgent(agent string) error {
 	switch agent {
-	case "agy", "codex":
+	case "agy", "codex", "pi":
 		return nil
 	default:
-		return fmt.Errorf("unsupported agent %q (expected agy or codex)", agent)
+		return fmt.Errorf("unsupported agent %q (expected agy, codex, or pi)", agent)
 	}
 }
 
@@ -136,6 +139,7 @@ func RealPath(p string) string {
 type rawProjectMeta struct {
 	Name               string `toml:"name"`
 	DefaultAgent       string `toml:"default_agent"`
+	DefaultModel       string `toml:"default_model"`
 	ControllerTemplate string `toml:"controller_template"`
 	ShowWorktreeSpaces *bool  `toml:"show_worktree_spaces"`
 }
@@ -144,6 +148,7 @@ type rawProjectConfig struct {
 	Project            *rawProjectMeta `toml:"project"`
 	Name               string          `toml:"name"`
 	DefaultAgent       string          `toml:"default_agent"`
+	DefaultModel       string          `toml:"default_model"`
 	ControllerTemplate string          `toml:"controller_template"`
 	ShowWorktreeSpaces *bool           `toml:"show_worktree_spaces"`
 	Repos              any             `toml:"repos"`
@@ -162,6 +167,7 @@ func Load(projectDir string) (*Project, error) {
 
 	name := strings.TrimSpace(raw.Name)
 	defaultAgent := strings.TrimSpace(raw.DefaultAgent)
+	defaultModel := strings.TrimSpace(raw.DefaultModel)
 	controllerTemplate := strings.TrimSpace(raw.ControllerTemplate)
 	showSpaces := true
 	if raw.ShowWorktreeSpaces != nil {
@@ -174,6 +180,9 @@ func Load(projectDir string) (*Project, error) {
 		}
 		if v := strings.TrimSpace(raw.Project.DefaultAgent); v != "" {
 			defaultAgent = v
+		}
+		if v := strings.TrimSpace(raw.Project.DefaultModel); v != "" {
+			defaultModel = v
 		}
 		if v := strings.TrimSpace(raw.Project.ControllerTemplate); v != "" {
 			controllerTemplate = v
@@ -280,6 +289,7 @@ func Load(projectDir string) (*Project, error) {
 		Dir:                dir,
 		ShowWorktreeSpaces: showSpaces,
 		DefaultAgent:       defaultAgent,
+		DefaultModel:       defaultModel,
 		ControllerTemplate: controllerTemplate,
 		Repos:              repos,
 	}, nil
@@ -461,6 +471,7 @@ func Init(opts InitOptions) (*InitResult, error) {
 	if err := ValidateAgent(agent); err != nil {
 		return nil, err
 	}
+	model := strings.TrimSpace(opts.DefaultModel)
 
 	projectsDir, err := ProjectsDir()
 	if err != nil {
@@ -520,7 +531,7 @@ func Init(opts InitOptions) (*InitResult, error) {
 	}
 
 	// Write project.toml
-	tomlContent, err := renderProjectTOML(slug, agent, DefaultControllerTemplate, true, repos)
+	tomlContent, err := renderProjectTOML(slug, agent, model, DefaultControllerTemplate, true, repos)
 	if err != nil {
 		return nil, err
 	}
@@ -564,6 +575,7 @@ func Init(opts InitOptions) (*InitResult, error) {
 		ContextMD:          RealPath(contextPath),
 		AgentsMD:           RealPath(agentsPath),
 		DefaultAgent:       agent,
+		DefaultModel:       model,
 		ControllerTemplate: DefaultControllerTemplate,
 		ShowWorktreeSpaces: true,
 		Repos:              repos,
@@ -597,12 +609,13 @@ func writeAgentsMD(agentsPath string) error {
 	return nil
 }
 
-func renderProjectTOML(slug, defaultAgent, controllerTemplate string, showSpaces bool, repos []Repo) ([]byte, error) {
+func renderProjectTOML(slug, defaultAgent, defaultModel, controllerTemplate string, showSpaces bool, repos []Repo) ([]byte, error) {
 	var buf bytes.Buffer
 	type projectSection struct {
 		Name               string `toml:"name"`
 		ShowWorktreeSpaces bool   `toml:"show_worktree_spaces"`
 		DefaultAgent       string `toml:"default_agent"`
+		DefaultModel       string `toml:"default_model,omitempty"`
 		ControllerTemplate string `toml:"controller_template"`
 	}
 	type tomlDoc struct {
@@ -618,6 +631,7 @@ func renderProjectTOML(slug, defaultAgent, controllerTemplate string, showSpaces
 			Name:               slug,
 			ShowWorktreeSpaces: showSpaces,
 			DefaultAgent:       defaultAgent,
+			DefaultModel:       defaultModel,
 			ControllerTemplate: controllerTemplate,
 		},
 		Repos: repoMap,

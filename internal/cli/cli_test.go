@@ -133,7 +133,7 @@ func TestCLIInitProjectsAndSetupTempHome(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &dryRep); err != nil {
 		t.Fatalf("parse setup dry-run JSON: %v", err)
 	}
-	if !dryRep.DryRun || len(dryRep.Files) != 6 {
+	if !dryRep.DryRun || len(dryRep.Files) != 7 {
 		t.Fatalf("unexpected dry-run report: %+v", dryRep)
 	}
 
@@ -146,6 +146,9 @@ func TestCLIInitProjectsAndSetupTempHome(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, ".config", "herdr-core", "templates", "worker-codex.md")); err != nil {
 		t.Errorf("expected installed template: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".config", "herdr-core", "templates", "worker-pi.md")); err != nil {
+		t.Errorf("expected installed worker-pi template: %v", err)
 	}
 }
 
@@ -433,23 +436,15 @@ func TestCLISpawnAgyCodexStatusAndRemoveFlows(t *testing.T) {
 		t.Errorf("agy prompt missing expected sections:\n%s", promptArg)
 	}
 
-	// 2. Spawn codex worker with --hidden -> uses worker-codex template + retry helper, no Herdr calls!
+	// 2. Spawn codex worker with --hidden and no --model -> uses explicit codex --no-daemon -- <rules+task>, no Herdr calls!
 	var codexRunArgs []string
-	codexSendCalled := false
 	hcCodex := &mockRunner{
 		handler: func(_ string, args []string) ([]byte, []byte, error) {
-			switch args[0] {
-			case "run":
+			if args[0] == "run" {
 				codexRunArgs = args
-				return []byte(`{"address":"t2s","name":"svc-feat2","state":"live","first_message":{"sent":false,"reason":"starting"}}`), nil, nil
-			case "get":
-				return []byte(`{"address":"t2s","state":"live","status":{"state":"idle"}}`), nil, nil
-			case "send":
-				codexSendCalled = true
-				return []byte(`{"started":true,"turn":1}`), nil, nil
-			default:
-				return nil, nil, errors.New("unexpected hc call")
+				return []byte(`{"address":"t2s","name":"svc-feat2","state":"live"}`), nil, nil
 			}
+			return nil, nil, errors.New("unexpected hc call for codex")
 		},
 	}
 	herdrHidden := &mockRunner{
@@ -460,12 +455,7 @@ func TestCLISpawnAgyCodexStatusAndRemoveFlows(t *testing.T) {
 	}
 	out.Reset()
 	appCodex := &App{
-		HC: &hc.Client{
-			Runner:        hcCodex,
-			RetryAttempts: 2,
-			RetryDelay:    time.Millisecond,
-			Sleep:         func(context.Context, time.Duration) error { return nil },
-		},
+		HC:     &hc.Client{Runner: hcCodex},
 		Herdr:  &herdr.Client{Runner: herdrHidden},
 		Stdout: &out,
 		Stderr: &bytes.Buffer{},
@@ -475,14 +465,111 @@ func TestCLISpawnAgyCodexStatusAndRemoveFlows(t *testing.T) {
 	if err := appCodex.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "feat2", "--agent", "codex", "--hidden", "--task", "write tests"}); err != nil {
 		t.Fatalf("fm spawn codex failed: %v", err)
 	}
-	if !codexSendCalled {
-		t.Errorf("expected codex retry helper to invoke hc send")
+	var codexSpawnRes SpawnResult
+	if err := json.Unmarshal(out.Bytes(), &codexSpawnRes); err != nil {
+		t.Fatalf("decode codex spawn JSON: %v", err)
 	}
-	if !slices.Contains(codexRunArgs, "worker-codex") {
-		t.Errorf("expected worker-codex template in hc run args: %v", codexRunArgs)
+	if codexSpawnRes.Agent != "codex" || codexSpawnRes.Model != "" || codexSpawnRes.FirstMessage == nil || !codexSpawnRes.FirstMessage.Sent {
+		t.Errorf("unexpected codex spawn result: %+v", codexSpawnRes)
 	}
-	if slices.Contains(codexRunArgs, "--") {
-		t.Errorf("template run should not pass '--' separator: %v", codexRunArgs)
+	sepIdx := slices.Index(codexRunArgs, "--")
+	if sepIdx < 0 || sepIdx+5 != len(codexRunArgs) {
+		t.Fatalf("expected '-- codex --no-daemon -- <prompt>' tail in hc run args: %v", codexRunArgs)
+	}
+	if !slices.Equal(codexRunArgs[sepIdx:sepIdx+4], []string{"--", "codex", "--no-daemon", "--"}) {
+		t.Errorf("unexpected codex argv prefix: %v", codexRunArgs[sepIdx:])
+	}
+	if slices.Contains(codexRunArgs, "--model") {
+		t.Errorf("codex spawn without --model must not pass --model: %v", codexRunArgs)
+	}
+	codexPromptArg := codexRunArgs[len(codexRunArgs)-1]
+	if !strings.Contains(codexPromptArg, "scoped worker agent") || !strings.Contains(codexPromptArg, "write tests") {
+		t.Errorf("codex prompt missing expected content:\n%s", codexPromptArg)
+	}
+
+	// 2b. Spawn pi worker with --model -> passes pi --model <model> --append-system-prompt <rules> -- <task>.
+	var piRunArgs []string
+	hcPi := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			if args[0] == "run" {
+				piRunArgs = args
+				return []byte(`{"address":"t3s","name":"svc-feat3","state":"live"}`), nil, nil
+			}
+			return nil, nil, errors.New("unexpected hc call for pi")
+		},
+	}
+	out.Reset()
+	appPi := &App{
+		HC:     &hc.Client{Runner: hcPi},
+		Herdr:  &herdr.Client{Runner: herdrHidden},
+		Stdout: &out,
+		Stderr: &bytes.Buffer{},
+		Getwd:  func() (string, error) { return initRes.Dir, nil },
+		Getenv: func(k string) string {
+			if k == "HC_TERMINAL_ID" {
+				return "t1q"
+			}
+			return ""
+		},
+	}
+	if err := appPi.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "feat3", "--agent", "pi", "--model", "local-glimmer/muse-glimmer-1.5-30b", "--hidden", "--task", "refactor parser"}); err != nil {
+		t.Fatalf("fm spawn pi failed: %v", err)
+	}
+	var piSpawnRes SpawnResult
+	if err := json.Unmarshal(out.Bytes(), &piSpawnRes); err != nil {
+		t.Fatalf("decode pi spawn JSON: %v", err)
+	}
+	if piSpawnRes.Agent != "pi" || piSpawnRes.Model != "local-glimmer/muse-glimmer-1.5-30b" || piSpawnRes.FirstMessage == nil || !piSpawnRes.FirstMessage.Sent {
+		t.Errorf("unexpected pi spawn result: %+v", piSpawnRes)
+	}
+	for _, req := range []string{"agent=pi", "model=local-glimmer/muse-glimmer-1.5-30b", "pi", "--model", "local-glimmer/muse-glimmer-1.5-30b", "--append-system-prompt"} {
+		if !slices.Contains(piRunArgs, req) {
+			t.Errorf("pi hc run args missing %q: %v", req, piRunArgs)
+		}
+	}
+	piTaskArg := piRunArgs[len(piRunArgs)-1]
+	if !strings.Contains(piTaskArg, "refactor parser") || !strings.Contains(piTaskArg, "hc send t1q") {
+		t.Errorf("pi task arg missing expected content:\n%s", piTaskArg)
+	}
+
+	// 2c. Project default_agent=pi + default_model inherits automatically, and does not leak to --agent agy.
+	var piInitOut bytes.Buffer
+	piInitApp := &App{Stdout: &piInitOut, Stderr: &bytes.Buffer{}}
+	if err := piInitApp.Run(ctx, []string{"init", "glimmer-lab", "svc", "--default-agent", "pi", "--default-model", "local-glimmer/muse-glimmer-1.5-30b"}); err != nil {
+		t.Fatalf("init glimmer-lab failed: %v", err)
+	}
+	var glimmerInit project.InitResult
+	if err := json.Unmarshal(piInitOut.Bytes(), &glimmerInit); err != nil {
+		t.Fatalf("decode glimmer-lab init: %v", err)
+	}
+	var inheritedArgs []string
+	hcInherit := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			inheritedArgs = args
+			return []byte(`{"address":"t4s","name":"svc-feat4","state":"live"}`), nil, nil
+		},
+	}
+	out.Reset()
+	appInherit := &App{
+		HC:     &hc.Client{Runner: hcInherit},
+		Herdr:  &herdr.Client{Runner: herdrHidden},
+		Stdout: &out,
+		Stderr: &bytes.Buffer{},
+		Getwd:  func() (string, error) { return glimmerInit.Dir, nil },
+		Getenv: func(string) string { return "" },
+	}
+	if err := appInherit.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "feat4", "--hidden", "--task", "inherit model"}); err != nil {
+		t.Fatalf("spawn inherited pi failed: %v", err)
+	}
+	if !slices.Contains(inheritedArgs, "local-glimmer/muse-glimmer-1.5-30b") || !slices.Contains(inheritedArgs, "model=local-glimmer/muse-glimmer-1.5-30b") {
+		t.Errorf("expected inherited default_model in hc args: %v", inheritedArgs)
+	}
+	out.Reset()
+	if err := appInherit.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "feat5", "--agent", "agy", "--hidden", "--task", "override agent"}); err != nil {
+		t.Fatalf("spawn overridden agy failed: %v", err)
+	}
+	if slices.Contains(inheritedArgs, "local-glimmer/muse-glimmer-1.5-30b") {
+		t.Errorf("default_model for pi should not leak when overriding --agent agy: %v", inheritedArgs)
 	}
 
 	// 3. fm status lab --json (with hc ls omitting labels -> fallback to hc get).
@@ -1161,5 +1248,208 @@ func TestCLINameDiffersFromSlugAcrossCommands(t *testing.T) {
 	}
 	if !slices.Equal(killed, []string{"t2s", "t4s"}) || !slices.Equal(removed, []string{"t2s", "t4s"}) {
 		t.Errorf("expected both devxp and first-mate-lab terminals killed+removed, got killed=%v removed=%v", killed, removed)
+	}
+}
+
+func TestCLISpawnCodexModelForwardingAndInheritance(t *testing.T) {
+	ctx := context.Background()
+	setupTempEnv(t)
+
+	herdrHidden := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			t.Errorf("herdr-app must not be called when --hidden is set: %v", args)
+			return nil, nil, errors.New("unexpected herdr call")
+		},
+	}
+
+	// 1. Project without default_model: explicit --agent codex --model <model> and without --model.
+	var baseInitOut bytes.Buffer
+	initApp := &App{Stdout: &baseInitOut, Stderr: &bytes.Buffer{}}
+	if err := initApp.Run(ctx, []string{"init", "base-lab", "svc"}); err != nil {
+		t.Fatalf("init base-lab failed: %v", err)
+	}
+	var baseInit project.InitResult
+	if err := json.Unmarshal(baseInitOut.Bytes(), &baseInit); err != nil {
+		t.Fatalf("decode base-lab init: %v", err)
+	}
+
+	var runArgs []string
+	hcMock := &mockRunner{
+		handler: func(_ string, args []string) ([]byte, []byte, error) {
+			if args[0] != "run" {
+				return nil, nil, errors.New("unexpected hc call: " + args[0])
+			}
+			runArgs = args
+			return []byte(`{"address":"t1c","name":"svc-wt","state":"live"}`), nil, nil
+		},
+	}
+
+	var out bytes.Buffer
+	baseApp := &App{
+		HC:     &hc.Client{Runner: hcMock},
+		Herdr:  &herdr.Client{Runner: herdrHidden},
+		Stdout: &out,
+		Stderr: &bytes.Buffer{},
+		Getwd:  func() (string, error) { return baseInit.Dir, nil },
+		Getenv: func(k string) string {
+			if k == "HC_TERMINAL_ID" {
+				return "t2d"
+			}
+			return ""
+		},
+	}
+
+	// 1a. fm spawn --agent codex --model gpt-6.3-astra
+	if err := baseApp.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "codex-with-model", "--agent", "codex", "--model", "gpt-6.3-astra", "--hidden", "--task", "review changes"}); err != nil {
+		t.Fatalf("spawn codex with --model failed: %v", err)
+	}
+	var res SpawnResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("decode codex --model spawn JSON: %v", err)
+	}
+	if res.Agent != "codex" || res.Model != "gpt-6.3-astra" || res.FirstMessage == nil || !res.FirstMessage.Sent {
+		t.Fatalf("unexpected codex --model spawn result: %+v", res)
+	}
+	for _, req := range []string{"agent=codex", "model=gpt-6.3-astra"} {
+		if !slices.Contains(runArgs, req) {
+			t.Errorf("codex --model hc run args missing label %q: %v", req, runArgs)
+		}
+	}
+	sepIdx := slices.Index(runArgs, "--")
+	if sepIdx < 0 || sepIdx+7 != len(runArgs) {
+		t.Fatalf("expected '-- codex --no-daemon --model gpt-6.3-astra -- <prompt>' tail in hc run args: %v", runArgs)
+	}
+	wantTail := []string{"--", "codex", "--no-daemon", "--model", "gpt-6.3-astra", "--"}
+	if !slices.Equal(runArgs[sepIdx:sepIdx+6], wantTail) {
+		t.Errorf("codex --model argv prefix = %v, want %v", runArgs[sepIdx:sepIdx+6], wantTail)
+	}
+	promptArg := runArgs[len(runArgs)-1]
+	if !strings.Contains(promptArg, "scoped worker agent") || !strings.Contains(promptArg, "review changes") || !strings.Contains(promptArg, "hc send t2d") {
+		t.Errorf("codex --model prompt missing expected content:\n%s", promptArg)
+	}
+
+	// 1b. fm spawn --agent codex without --model
+	out.Reset()
+	runArgs = nil
+	if err := baseApp.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "codex-no-model", "--agent", "codex", "--hidden", "--task", "audit repo"}); err != nil {
+		t.Fatalf("spawn codex without --model failed: %v", err)
+	}
+	res = SpawnResult{}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("decode codex no-model spawn JSON: %v", err)
+	}
+	if res.Agent != "codex" || res.Model != "" || res.FirstMessage == nil || !res.FirstMessage.Sent {
+		t.Fatalf("unexpected codex no-model spawn result: %+v", res)
+	}
+	if slices.Contains(runArgs, "--model") {
+		t.Errorf("codex spawn without --model must not pass --model: %v", runArgs)
+	}
+	for _, a := range runArgs {
+		if strings.HasPrefix(a, "model=") {
+			t.Errorf("codex spawn without --model must not set model= label: %v", runArgs)
+		}
+	}
+	sepIdx = slices.Index(runArgs, "--")
+	if sepIdx < 0 || sepIdx+5 != len(runArgs) {
+		t.Fatalf("expected '-- codex --no-daemon -- <prompt>' tail in hc run args: %v", runArgs)
+	}
+	wantNoModelTail := []string{"--", "codex", "--no-daemon", "--"}
+	if !slices.Equal(runArgs[sepIdx:sepIdx+4], wantNoModelTail) {
+		t.Errorf("codex no-model argv prefix = %v, want %v", runArgs[sepIdx:sepIdx+4], wantNoModelTail)
+	}
+	promptArg = runArgs[len(runArgs)-1]
+	if !strings.Contains(promptArg, "scoped worker agent") || !strings.Contains(promptArg, "audit repo") || !strings.Contains(promptArg, "hc send t2d") {
+		t.Errorf("codex no-model prompt missing expected content:\n%s", promptArg)
+	}
+
+	// 2. Project with default_agent=codex + default_model=gpt-6.3-astra
+	var codexInitOut bytes.Buffer
+	codexInitApp := &App{Stdout: &codexInitOut, Stderr: &bytes.Buffer{}}
+	if err := codexInitApp.Run(ctx, []string{"init", "codex-lab", "svc", "--default-agent", "codex", "--default-model", "gpt-6.3-astra"}); err != nil {
+		t.Fatalf("init codex-lab failed: %v", err)
+	}
+	var codexInit project.InitResult
+	if err := json.Unmarshal(codexInitOut.Bytes(), &codexInit); err != nil {
+		t.Fatalf("decode codex-lab init: %v", err)
+	}
+
+	codexApp := &App{
+		HC:     &hc.Client{Runner: hcMock},
+		Herdr:  &herdr.Client{Runner: herdrHidden},
+		Stdout: &out,
+		Stderr: &bytes.Buffer{},
+		Getwd:  func() (string, error) { return codexInit.Dir, nil },
+		Getenv: func(string) string { return "" },
+	}
+
+	// 2a. Inherits default_agent=codex and default_model when neither flag is passed.
+	out.Reset()
+	runArgs = nil
+	if err := codexApp.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "codex-inherit", "--hidden", "--task", "inherit codex model"}); err != nil {
+		t.Fatalf("spawn inherited codex failed: %v", err)
+	}
+	res = SpawnResult{}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("decode inherited codex JSON: %v", err)
+	}
+	if res.Agent != "codex" || res.Model != "gpt-6.3-astra" || res.FirstMessage == nil || !res.FirstMessage.Sent {
+		t.Fatalf("unexpected inherited codex result: %+v", res)
+	}
+	sepIdx = slices.Index(runArgs, "--")
+	if sepIdx < 0 || sepIdx+7 != len(runArgs) || !slices.Equal(runArgs[sepIdx:sepIdx+6], wantTail) {
+		t.Errorf("expected inherited codex argv with --model gpt-6.3-astra, got: %v", runArgs)
+	}
+	if !slices.Contains(runArgs, "model=gpt-6.3-astra") {
+		t.Errorf("expected model=gpt-6.3-astra label: %v", runArgs)
+	}
+
+	// 2b. Explicit --agent codex (matching default_agent) without --model still inherits default_model.
+	out.Reset()
+	runArgs = nil
+	if err := codexApp.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "codex-same-agent", "--agent", "codex", "--hidden", "--task", "same agent inherit"}); err != nil {
+		t.Fatalf("spawn explicit --agent codex failed: %v", err)
+	}
+	res = SpawnResult{}
+	_ = json.Unmarshal(out.Bytes(), &res)
+	if res.Agent != "codex" || res.Model != "gpt-6.3-astra" || !slices.Contains(runArgs, "--model") {
+		t.Errorf("expected --agent codex matching default_agent to inherit default_model: res=%+v args=%v", res, runArgs)
+	}
+
+	// 2c. Explicit --model overrides default_model.
+	out.Reset()
+	runArgs = nil
+	if err := codexApp.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", "codex-override-model", "--model", "gpt-5.4-mini", "--hidden", "--task", "override model"}); err != nil {
+		t.Fatalf("spawn codex override model failed: %v", err)
+	}
+	res = SpawnResult{}
+	_ = json.Unmarshal(out.Bytes(), &res)
+	if res.Model != "gpt-5.4-mini" || !slices.Contains(runArgs, "gpt-5.4-mini") || !slices.Contains(runArgs, "model=gpt-5.4-mini") {
+		t.Errorf("expected overridden model gpt-5.4-mini: res=%+v args=%v", res, runArgs)
+	}
+	if slices.Contains(runArgs, "gpt-6.3-astra") {
+		t.Errorf("overridden model should not contain default_model: %v", runArgs)
+	}
+
+	// 2d. Overriding --agent to pi or agy does NOT leak codex's default_model.
+	for _, tc := range []struct {
+		wt    string
+		agent string
+	}{
+		{wt: "override-to-pi", agent: "pi"},
+		{wt: "override-to-agy", agent: "agy"},
+	} {
+		out.Reset()
+		runArgs = nil
+		if err := codexApp.Run(ctx, []string{"spawn", "--repo", "svc", "--worktree", tc.wt, "--agent", tc.agent, "--hidden", "--task", "override agent"}); err != nil {
+			t.Fatalf("spawn overridden --agent %s failed: %v", tc.agent, err)
+		}
+		res = SpawnResult{}
+		_ = json.Unmarshal(out.Bytes(), &res)
+		if res.Agent != tc.agent || res.Model != "" {
+			t.Errorf("expected agent=%s with empty model, got: %+v", tc.agent, res)
+		}
+		if slices.Contains(runArgs, "gpt-6.3-astra") || slices.Contains(runArgs, "--model") || slices.Contains(runArgs, "model=gpt-6.3-astra") {
+			t.Errorf("codex default_model leaked into --agent %s args: %v", tc.agent, runArgs)
+		}
 	}
 }
