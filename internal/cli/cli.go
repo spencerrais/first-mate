@@ -148,9 +148,9 @@ func (a *App) printUsage() {
 	fmt.Fprintln(a.stdout(), `fm - First Mate multi-repo project orchestrator
 
 Usage:
-  fm init <slug> [repos...] [--default-agent agy|codex] [--force]
+  fm init <slug> [repos...] [--default-agent agy|codex|pi] [--default-model <model>] [--force]
   fm open [project] [--no-focus]
-  fm spawn --repo <repo> --worktree <wt> --task <prompt> [--project <p>] [--branch <b>] [--base <ref>] [--agent agy|codex] [--name <n>] [--focus] [--visible|--hidden]
+  fm spawn --repo <repo> --worktree <wt> --task <prompt> [--project <p>] [--branch <b>] [--base <ref>] [--agent agy|codex|pi] [--model <model>] [--name <n>] [--focus] [--visible|--hidden]
   fm projects [--json]
   fm status [project] [--json]
   fm remove --repo <repo> --worktree <wt> [--project <p>] [--delete-branch] [--force]
@@ -208,11 +208,12 @@ func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 	return positionals, nil
 }
 
-// 1. fm init <slug> [repos...] [--default-agent agy|codex] [--force]
+// 1. fm init <slug> [repos...] [--default-agent agy|codex|pi] [--default-model <model>] [--force]
 func (a *App) runInit(_ context.Context, args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(a.stderr())
-	defaultAgent := fs.String("default-agent", project.DefaultAgent, "default worker agent (agy|codex)")
+	defaultAgent := fs.String("default-agent", project.DefaultAgent, "default worker agent (agy|codex|pi)")
+	defaultModel := fs.String("default-model", "", "default worker model (e.g. local-glimmer/muse-glimmer-1.5-30b)")
 	force := fs.Bool("force", false, "overwrite existing project files")
 
 	pos, err := parseInterspersed(fs, args)
@@ -223,13 +224,14 @@ func (a *App) runInit(_ context.Context, args []string) error {
 		return err
 	}
 	if len(pos) < 1 {
-		return errors.New("usage: fm init <slug> [repos...] [--default-agent agy|codex] [--force]")
+		return errors.New("usage: fm init <slug> [repos...] [--default-agent agy|codex|pi] [--default-model <model>] [--force]")
 	}
 
 	res, err := project.Init(project.InitOptions{
 		Slug:         pos[0],
 		RepoArgs:     pos[1:],
 		DefaultAgent: *defaultAgent,
+		DefaultModel: *defaultModel,
 		Force:        *force,
 		Cwd:          a.cwd(),
 	})
@@ -408,6 +410,7 @@ type SpawnResult struct {
 	ReusedBranch      bool             `json:"reused_branch"`
 	EnvCopied         bool             `json:"env_copied"`
 	Agent             string           `json:"agent"`
+	Model             string           `json:"model,omitempty"`
 	TerminalID        string           `json:"terminal_id"`
 	TerminalName      string           `json:"terminal_name"`
 	Parent            string           `json:"parent,omitempty"`
@@ -419,7 +422,7 @@ type SpawnResult struct {
 	FirstMessage      *hc.FirstMessage `json:"first_message,omitempty"`
 }
 
-// 3. fm spawn --repo <repo> --worktree <wt> --task <prompt> [--project <p>] [--branch <b>] [--base <ref>] [--agent agy|codex] [--name <n>] [--focus] [--visible|--hidden]
+// 3. fm spawn --repo <repo> --worktree <wt> --task <prompt> [--project <p>] [--branch <b>] [--base <ref>] [--agent agy|codex|pi] [--model <model>] [--name <n>] [--focus] [--visible|--hidden]
 func (a *App) runSpawn(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("spawn", flag.ContinueOnError)
 	fs.SetOutput(a.stderr())
@@ -429,7 +432,8 @@ func (a *App) runSpawn(ctx context.Context, args []string) error {
 	projectArg := fs.String("project", "", "project slug or path (default: detect from cwd)")
 	branchArg := fs.String("branch", "", "git branch name (default: worktree name)")
 	baseArg := fs.String("base", "", "base git ref when creating a new branch")
-	agentArg := fs.String("agent", "", "worker agent (agy|codex)")
+	agentArg := fs.String("agent", "", "worker agent (agy|codex|pi)")
+	modelArg := fs.String("model", "", "worker model override (e.g. local-glimmer/muse-glimmer-1.5-30b)")
 	nameArg := fs.String("name", "", "hc terminal name override")
 	focus := fs.Bool("focus", false, "focus the worker space or agent")
 	visibleFlag := fs.Bool("visible", false, "create/show a Herdr space for the worktree")
@@ -464,6 +468,7 @@ func (a *App) runSpawn(ctx context.Context, args []string) error {
 	}
 
 	agent := strings.TrimSpace(*agentArg)
+	agentOverridden := agent != ""
 	if agent == "" {
 		agent = proj.DefaultAgent
 	}
@@ -472,6 +477,11 @@ func (a *App) runSpawn(ctx context.Context, args []string) error {
 	}
 	if err := project.ValidateAgent(agent); err != nil {
 		return err
+	}
+
+	model := strings.TrimSpace(*modelArg)
+	if model == "" && (!agentOverridden || agent == proj.DefaultAgent) {
+		model = proj.DefaultModel
 	}
 
 	visible := proj.ShowWorktreeSpaces
@@ -540,6 +550,9 @@ func (a *App) runSpawn(ctx context.Context, args []string) error {
 		"agent=" + agent,
 		"role=worker",
 	}
+	if model != "" {
+		labels = append(labels, "model="+model)
+	}
 	if spaceID != "" {
 		labels = append(labels, "herdr.space="+spaceID)
 	}
@@ -564,8 +577,28 @@ func (a *App) runSpawn(ctx context.Context, args []string) error {
 		fullPrompt := rules + "\n\n" + taskBody
 		runOpts.Argv = []string{"agy", "-i", fullPrompt}
 	case "codex":
-		runOpts.Template = "worker-codex"
-		runOpts.Task = taskBody
+		rules, err := assets.TemplateBody("worker-codex")
+		if err != nil {
+			return err
+		}
+		fullPrompt := rules + "\n\n" + taskBody
+		argv := []string{"codex", "--no-daemon"}
+		if model != "" {
+			argv = append(argv, "--model", model)
+		}
+		argv = append(argv, "--", fullPrompt)
+		runOpts.Argv = argv
+	case "pi":
+		rules, err := assets.TemplateBody("worker-pi")
+		if err != nil {
+			return err
+		}
+		argv := []string{"pi"}
+		if model != "" {
+			argv = append(argv, "--model", model)
+		}
+		argv = append(argv, "--append-system-prompt", rules, "--", taskBody)
+		runOpts.Argv = argv
 	}
 
 	term, err := a.hcClient().Run(ctx, runOpts)
@@ -573,7 +606,7 @@ func (a *App) runSpawn(ctx context.Context, args []string) error {
 		return err
 	}
 
-	if agent == "agy" {
+	if len(runOpts.Argv) > 0 {
 		firstMsg = &hc.FirstMessage{Sent: true}
 	} else {
 		firstMsg = a.hcClient().EnsureFirstMessageSent(ctx, term, taskBody)
@@ -598,6 +631,7 @@ func (a *App) runSpawn(ctx context.Context, args []string) error {
 		ReusedBranch:      wtRes.ReusedBranch,
 		EnvCopied:         wtRes.EnvCopied,
 		Agent:             agent,
+		Model:             model,
 		TerminalID:        term.Address,
 		TerminalName:      term.Name,
 		Parent:            parentID,
@@ -664,6 +698,7 @@ type StatusTerminal struct {
 	Worktree string            `json:"worktree,omitempty"`
 	Branch   string            `json:"branch,omitempty"`
 	Agent    string            `json:"agent,omitempty"`
+	Model    string            `json:"model,omitempty"`
 	State    string            `json:"state,omitempty"`
 	Status   string            `json:"status,omitempty"`
 	Parent   string            `json:"parent,omitempty"`
@@ -727,6 +762,7 @@ func (a *App) runStatus(ctx context.Context, args []string) error {
 			Worktree: t.Labels["worktree"],
 			Branch:   t.Labels["branch"],
 			Agent:    agent,
+			Model:    t.Labels["model"],
 			State:    t.State,
 			Status:   t.Status.StateString(),
 			Parent:   t.Parent,

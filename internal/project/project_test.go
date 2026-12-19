@@ -91,8 +91,14 @@ func TestInitListAndResolve(t *testing.T) {
 	if !strings.Contains(string(agentsData), "First Mate") {
 		t.Errorf("AGENTS.md missing First Mate controller rules")
 	}
-	if !strings.Contains(string(agentsData), "Delegate all code/file edits inside member repos to workers") {
+	if !strings.Contains(string(agentsData), "Delegate all code/file edits and agent-driven reviews inside member repos to visible workers") {
 		t.Errorf("AGENTS.md missing delegation rule")
+	}
+	if !strings.Contains(string(agentsData), "codex exec") || !strings.Contains(string(agentsData), "pi -p") {
+		t.Errorf("AGENTS.md missing prohibition on headless background CLIs")
+	}
+	if !strings.Contains(string(agentsData), "pi --list-models") {
+		t.Errorf("AGENTS.md missing pi --list-models guidance")
 	}
 	if !strings.Contains(string(agentsData), "Use feature branches and pull requests") || !strings.Contains(string(agentsData), "gh pr create") {
 		t.Errorf("AGENTS.md missing PR-workflow rule")
@@ -113,7 +119,29 @@ func TestInitListAndResolve(t *testing.T) {
 		t.Errorf("expected error when re-initializing existing project without --force")
 	}
 
-	// Re-init with --force succeeds.
+	// Re-init with --force and pi + default_model succeeds and round-trips through Load.
+	piRes, err := Init(InitOptions{
+		Slug:         "demo-lab",
+		RepoArgs:     []string{"alpha"},
+		DefaultAgent: "pi",
+		DefaultModel: "local-glimmer/muse-glimmer-1.5-30b",
+		Force:        true,
+	})
+	if err != nil {
+		t.Fatalf("Init --force with pi failed: %v", err)
+	}
+	if piRes.DefaultAgent != "pi" || piRes.DefaultModel != "local-glimmer/muse-glimmer-1.5-30b" {
+		t.Errorf("unexpected InitResult agent/model: %+v", piRes)
+	}
+	loadedPi, err := Load(piRes.Dir)
+	if err != nil {
+		t.Fatalf("Load pi project failed: %v", err)
+	}
+	if loadedPi.DefaultAgent != "pi" || loadedPi.DefaultModel != "local-glimmer/muse-glimmer-1.5-30b" {
+		t.Errorf("loaded pi project agent/model = %q/%q, want pi/local-glimmer/muse-glimmer-1.5-30b", loadedPi.DefaultAgent, loadedPi.DefaultModel)
+	}
+
+	// Re-init with --force back to agy succeeds and omits default_model.
 	if _, err := Init(InitOptions{Slug: "demo-lab", RepoArgs: []string{"alpha"}, DefaultAgent: "agy", Force: true}); err != nil {
 		t.Fatalf("Init --force failed: %v", err)
 	}

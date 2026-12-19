@@ -8,7 +8,7 @@ import (
 )
 
 func TestTemplateBody(t *testing.T) {
-	for _, name := range []string{"first-mate", "worker-agy", "worker-codex"} {
+	for _, name := range []string{"first-mate", "worker-agy", "worker-codex", "worker-pi"} {
 		body, err := TemplateBody(name)
 		if err != nil {
 			t.Fatalf("TemplateBody(%q) error: %v", name, err)
@@ -18,6 +18,18 @@ func TestTemplateBody(t *testing.T) {
 		}
 		if len(body) < 40 {
 			t.Errorf("TemplateBody(%q) unexpectedly short: %q", name, body)
+		}
+		if name == "first-mate" {
+			for _, want := range []string{
+				"Delegate all code/file edits and agent-driven reviews inside member repos to visible workers",
+				"codex exec",
+				"pi -p",
+				"pi --list-models",
+			} {
+				if !strings.Contains(body, want) {
+					t.Errorf("TemplateBody(%q) missing %q", name, want)
+				}
+			}
 		}
 	}
 }
@@ -36,8 +48,8 @@ func TestInstallDryRunForceAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry-run install failed: %v", err)
 	}
-	if len(dryReport.Files) != 6 {
-		t.Fatalf("expected 6 embedded assets, got %d: %+v", len(dryReport.Files), dryReport.Files)
+	if len(dryReport.Files) != 7 {
+		t.Fatalf("expected 7 embedded assets, got %d: %+v", len(dryReport.Files), dryReport.Files)
 	}
 	for _, f := range dryReport.Files {
 		if f.Status != "would_install" {
@@ -60,6 +72,7 @@ func TestInstallDryRunForceAndIdempotency(t *testing.T) {
 		filepath.Join(xdg, "herdr-core", "templates", "first-mate.md"),
 		filepath.Join(xdg, "herdr-core", "templates", "worker-agy.md"),
 		filepath.Join(xdg, "herdr-core", "templates", "worker-codex.md"),
+		filepath.Join(xdg, "herdr-core", "templates", "worker-pi.md"),
 		filepath.Join(herdrHome, "mods", "first-mates", "main.js"),
 		filepath.Join(herdrHome, "mods", "first-mates", "mod.json"),
 		filepath.Join(herdrHome, "layouts", "first-mate.json"),
